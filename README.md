@@ -1,8 +1,23 @@
-# NetLedger v1
+<p align="center">
+  <img src="assets/banner.svg" alt="NetLedger — Local-first, strictly read-only Windows outbound connection logger in Rust" width="100%" />
+</p>
 
-**Local-first, strictly read-only Windows outbound connection logger in Rust — powered by Windows IP Helper APIs, Authenticode verification, SQLite, and a `ratatui` TUI.**
+<p align="center">
+  <strong>Local-first, strictly read-only Windows outbound connection logger in Rust — IP Helper APIs, Authenticode verification, SQLite WAL, and <code>ratatui</code> TUI.</strong><br/>
+  <strong>أداة محلية للقراءة فقط بلغة Rust لتسجيل ومراقبة الاتصالات الصادرة على Windows — بواجهات IP Helper والتحقق من التوقيع الرقمي وقاعدة SQLite وواجهة ratatui الطرفية.</strong>
+</p>
 
-[English](#english) · [العربية](#العربية)
+<p align="center">
+  <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-1.82%2B-orange?style=for-the-badge&logo=rust&logoColor=white" alt="Rust 1.82+" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow?style=for-the-badge" alt="License: MIT" /></a>
+  <a href="https://github.com/byahmadammar/netledger/actions"><img src="https://img.shields.io/github/actions/workflow/status/byahmadammar/netledger/ci.yml?style=for-the-badge&label=CI" alt="CI Status" /></a>
+  <a href="#strictly-read-only-design-no-packet-driver-needed-in-v1"><img src="https://img.shields.io/badge/Mode-Read--Only%20%C2%B7%20No%20Driver-0ea5e9?style=for-the-badge" alt="Strictly Read-Only, No Driver" /></a>
+  <a href="#testing--code-quality"><img src="https://img.shields.io/badge/Clippy-0%20warnings-22c55e?style=for-the-badge" alt="Clippy 0 warnings" /></a>
+</p>
+
+<p align="center">
+  <strong>Language / اللغة:</strong> <a href="#english">English</a> · <a href="#العربية">العربية</a>
+</p>
 
 ---
 
