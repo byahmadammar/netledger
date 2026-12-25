@@ -1,0 +1,21 @@
+# Rust build artifacts
+target/
+/target
+**/*.rs.bk
+*.pdb
+*.exe
+
+# Local NetLedger SQLite databases and exported reports
+*.db
+*.db-shm
+*.db-wal
+exports/
+*.csv
+*.ndjson
+*.jsonl
+*.json
+!.vscode/settings.json
+
+# OS / editor metadata
+.DS_Store
+Thumbs.db

@@ -1,0 +1,405 @@
+//! Local-first reverse DNS resolver with bounded in-memory positive & negative TTL caching.
+//!
+//! Uses only OS-native `getnameinfo` (`ws2_32` on Windows, `libc` on Unix) and can be
+//! completely disabled (`--no-dns`) for zero-network air-gapped operation.
+
+use crate::model::extract_registrable_domain;
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::time::{Duration, Instant};
+
+/// Resolved hostname and derived registrable domain for a remote IP address.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResolvedHost {
+    pub hostname: Option<String>,
+    pub domain: Option<String>,
+}
+
+/// Pluggable reverse-DNS backend so tests and demo mode run deterministically offline.
+pub trait ReverseDnsBackend: Send + Sync + std::fmt::Debug {
+    fn lookup_ptr(&self, ip: IpAddr) -> Option<String>;
+}
+
+/// No-op reverse DNS backend used when `--no-dns` is enabled.
+#[derive(Debug, Default)]
+pub struct DisabledDnsBackend;
+
+impl ReverseDnsBackend for DisabledDnsBackend {
+    fn lookup_ptr(&self, _ip: IpAddr) -> Option<String> {
+        None
+    }
+}
+
+/// Deterministic map-backed reverse DNS backend for unit tests and `--demo` mode.
+#[derive(Debug, Default)]
+pub struct StaticDnsBackend {
+    records: HashMap<IpAddr, String>,
+}
+
+impl StaticDnsBackend {
+    pub fn new(records: HashMap<IpAddr, String>) -> Self {
+        Self { records }
+    }
+
+    /// Pre-populated realistic hostnames matching `DemoCollector`.
+    pub fn demo() -> Self {
+        let mut records = HashMap::new();
+        let pairs = [
+            ("140.82.121.4", "lb-140-82-121-4-fra.github.com"),
+            ("142.250.185.206", "fra16s52-in-f14.1e100.net"),
+            ("2620:1ec:c11::200", "settings-win.data.microsoft.com"),
+            ("13.107.42.16", "onedrive.live.com"),
+            ("198.51.100.77", "cdn-drop.suspicious-example.net"),
+            ("203.0.113.45", "relay-45.unknown-c2.example"),
+        ];
+        for (ip, host) in pairs {
+            if let Ok(parsed) = ip.parse::<IpAddr>() {
+                records.insert(parsed, host.to_string());
+            }
+        }
+        Self { records }
+    }
+}
+
+impl ReverseDnsBackend for StaticDnsBackend {
+    fn lookup_ptr(&self, ip: IpAddr) -> Option<String> {
+        self.records.get(&ip).cloned()
+    }
+}
+
+/// Native OS reverse-DNS backend backed by `getnameinfo(..., NI_NAMEREQD)`.
+#[derive(Debug, Default)]
+pub struct SystemDnsBackend;
+
+impl SystemDnsBackend {
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl ReverseDnsBackend for SystemDnsBackend {
+    fn lookup_ptr(&self, ip: IpAddr) -> Option<String> {
+        os_reverse_lookup(ip)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CacheEntry {
+    resolved: ResolvedHost,
+    expires_at: Instant,
+}
+
+/// Local TTL-cached reverse DNS resolver wrapping any `ReverseDnsBackend`.
+#[derive(Debug)]
+pub struct CachedDnsResolver {
+    backend: Box<dyn ReverseDnsBackend>,
+    enabled: bool,
+    positive_ttl: Duration,
+    negative_ttl: Duration,
+    capacity: usize,
+    cache: HashMap<IpAddr, CacheEntry>,
+}
+
+impl CachedDnsResolver {
+    pub fn new(
+        backend: Box<dyn ReverseDnsBackend>,
+        enabled: bool,
+        positive_ttl: Duration,
+        negative_ttl: Duration,
+        capacity: usize,
+    ) -> Self {
+        Self {
+            backend,
+            enabled,
+            positive_ttl,
+            negative_ttl,
+            capacity: capacity.max(16),
+            cache: HashMap::new(),
+        }
+    }
+
+    pub fn system(
+        enabled: bool,
+        positive_ttl: Duration,
+        negative_ttl: Duration,
+        capacity: usize,
+    ) -> Self {
+        let backend: Box<dyn ReverseDnsBackend> = if enabled {
+            Box::new(SystemDnsBackend::new())
+        } else {
+            Box::new(DisabledDnsBackend)
+        };
+        Self::new(backend, enabled, positive_ttl, negative_ttl, capacity)
+    }
+
+    /// Resolves `ip` to a hostname and registrable domain using the local TTL cache.
+    pub fn resolve(&mut self, ip: IpAddr) -> ResolvedHost {
+        if !self.enabled || ip.is_unspecified() {
+            return ResolvedHost::default();
+        }
+        let now = Instant::now();
+        if let Some(entry) = self.cache.get(&ip) {
+            if entry.expires_at > now {
+                return entry.resolved.clone();
+            }
+        }
+
+        let hostname = self
+            .backend
+            .lookup_ptr(ip)
+            .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
+            .filter(|h| !h.is_empty() && h.parse::<IpAddr>().is_err());
+
+        let domain = hostname.as_deref().and_then(extract_registrable_domain);
+
+        let ttl = if hostname.is_some() {
+            self.positive_ttl
+        } else {
+            self.negative_ttl
+        };
+
+        let resolved = ResolvedHost { hostname, domain };
+        self.evict_if_full(now);
+        self.cache.insert(
+            ip,
+            CacheEntry {
+                resolved: resolved.clone(),
+                expires_at: now + ttl,
+            },
+        );
+        resolved
+    }
+
+    /// Returns the number of entries currently held in the local cache.
+    pub fn cache_len(&self) -> usize {
+        self.cache.len()
+    }
+
+    fn evict_if_full(&mut self, now: Instant) {
+        if self.cache.len() < self.capacity {
+            return;
+        }
+        self.cache.retain(|_, entry| entry.expires_at > now);
+        if self.cache.len() >= self.capacity {
+            self.cache.clear();
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn os_reverse_lookup(ip: IpAddr) -> Option<String> {
+    use std::ffi::CStr;
+    use std::sync::OnceLock;
+    use windows_sys::Win32::Networking::WinSock::{
+        getnameinfo, WSAStartup, AF_INET, AF_INET6, IN6_ADDR, IN6_ADDR_0, IN_ADDR, IN_ADDR_0,
+        NI_MAXHOST, NI_NAMEREQD, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_IN6_0, WSADATA,
+    };
+
+    static WSA_INIT: OnceLock<bool> = OnceLock::new();
+    let initialized = *WSA_INIT.get_or_init(|| {
+        // SAFETY: `WSADATA` is an out-parameter struct initialized by `WSAStartup`.
+        let mut data: WSADATA = unsafe { std::mem::zeroed() };
+        // SAFETY: Request Winsock 2.2 once for the lifetime of the process.
+        unsafe { WSAStartup(0x0202, &raw mut data) == 0 }
+    });
+    if !initialized {
+        return None;
+    }
+
+    let mut host_buf = vec![0u8; NI_MAXHOST as usize];
+    let rc = match ip {
+        IpAddr::V4(v4) => {
+            let sin = SOCKADDR_IN {
+                sin_family: AF_INET,
+                sin_port: 0,
+                sin_addr: IN_ADDR {
+                    S_un: IN_ADDR_0 {
+                        S_addr: u32::from_ne_bytes(v4.octets()),
+                    },
+                },
+                sin_zero: [0; 8],
+            };
+            // SAFETY: `sin` is a properly initialized `SOCKADDR_IN` and `host_buf` has `NI_MAXHOST` bytes.
+            unsafe {
+                getnameinfo(
+                    (&raw const sin).cast::<SOCKADDR>(),
+                    std::mem::size_of::<SOCKADDR_IN>() as i32,
+                    host_buf.as_mut_ptr(),
+                    host_buf.len() as u32,
+                    std::ptr::null_mut(),
+                    0,
+                    NI_NAMEREQD as i32,
+                )
+            }
+        }
+        IpAddr::V6(v6) => {
+            let sin6 = SOCKADDR_IN6 {
+                sin6_family: AF_INET6,
+                sin6_port: 0,
+                sin6_flowinfo: 0,
+                sin6_addr: IN6_ADDR {
+                    u: IN6_ADDR_0 { Byte: v6.octets() },
+                },
+                Anonymous: SOCKADDR_IN6_0 { sin6_scope_id: 0 },
+            };
+            // SAFETY: `sin6` is a properly initialized `SOCKADDR_IN6` and `host_buf` has `NI_MAXHOST` bytes.
+            unsafe {
+                getnameinfo(
+                    (&raw const sin6).cast::<SOCKADDR>(),
+                    std::mem::size_of::<SOCKADDR_IN6>() as i32,
+                    host_buf.as_mut_ptr(),
+                    host_buf.len() as u32,
+                    std::ptr::null_mut(),
+                    0,
+                    NI_NAMEREQD as i32,
+                )
+            }
+        }
+    };
+
+    if rc != 0 {
+        return None;
+    }
+
+    let nul = host_buf
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(host_buf.len());
+    CStr::from_bytes_with_nul(&host_buf[..=nul.min(host_buf.len() - 1)])
+        .ok()
+        .and_then(|c| c.to_str().ok())
+        .map(str::to_string)
+}
+
+#[cfg(unix)]
+fn os_reverse_lookup(ip: IpAddr) -> Option<String> {
+    use std::ffi::CStr;
+
+    let mut host_buf = vec![0i8; libc::NI_MAXHOST as usize];
+    let rc = match ip {
+        IpAddr::V4(v4) => {
+            // SAFETY: `sockaddr_in` is a plain C struct zero-initialized before populating fields.
+            let mut sin: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+            sin.sin_family = libc::AF_INET as libc::sa_family_t;
+            sin.sin_addr = libc::in_addr {
+                s_addr: u32::from_ne_bytes(v4.octets()),
+            };
+            // SAFETY: Valid `sockaddr_in` and writable `host_buf`.
+            unsafe {
+                libc::getnameinfo(
+                    (&raw const sin).cast::<libc::sockaddr>(),
+                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                    host_buf.as_mut_ptr(),
+                    host_buf.len() as libc::socklen_t,
+                    std::ptr::null_mut(),
+                    0,
+                    libc::NI_NAMEREQD,
+                )
+            }
+        }
+        IpAddr::V6(v6) => {
+            // SAFETY: `sockaddr_in6` is a plain C struct zero-initialized before populating fields.
+            let mut sin6: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+            sin6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+            sin6.sin6_addr = libc::in6_addr {
+                s6_addr: v6.octets(),
+            };
+            // SAFETY: Valid `sockaddr_in6` and writable `host_buf`.
+            unsafe {
+                libc::getnameinfo(
+                    (&raw const sin6).cast::<libc::sockaddr>(),
+                    std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                    host_buf.as_mut_ptr(),
+                    host_buf.len() as libc::socklen_t,
+                    std::ptr::null_mut(),
+                    0,
+                    libc::NI_NAMEREQD,
+                )
+            }
+        }
+    };
+
+    if rc != 0 {
+        return None;
+    }
+
+    // SAFETY: `getnameinfo` succeeded and NUL-terminated `host_buf`.
+    unsafe { CStr::from_ptr(host_buf.as_ptr()) }
+        .to_str()
+        .ok()
+        .map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct CountingDns {
+        calls: Arc<AtomicUsize>,
+        inner: StaticDnsBackend,
+    }
+
+    impl ReverseDnsBackend for CountingDns {
+        fn lookup_ptr(&self, ip: IpAddr) -> Option<String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.lookup_ptr(ip)
+        }
+    }
+
+    #[test]
+    fn caches_positive_and_negative_dns_lookups() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let backend = CountingDns {
+            calls: Arc::clone(&calls),
+            inner: StaticDnsBackend::demo(),
+        };
+        let mut resolver = CachedDnsResolver::new(
+            Box::new(backend),
+            true,
+            Duration::from_secs(60),
+            Duration::from_secs(30),
+            64,
+        );
+
+        let gh: IpAddr = "140.82.121.4".parse().unwrap();
+        let r1 = resolver.resolve(gh);
+        let r2 = resolver.resolve(gh);
+        assert_eq!(
+            r1.hostname.as_deref(),
+            Some("lb-140-82-121-4-fra.github.com")
+        );
+        assert_eq!(r1.domain.as_deref(), Some("github.com"));
+        assert_eq!(r1, r2);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let unknown: IpAddr = "198.18.0.1".parse().unwrap();
+        let u1 = resolver.resolve(unknown);
+        let u2 = resolver.resolve(unknown);
+        assert_eq!(u1.hostname, None);
+        assert_eq!(u1, u2);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn disabled_resolver_never_queries_backend() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let backend = CountingDns {
+            calls: Arc::clone(&calls),
+            inner: StaticDnsBackend::demo(),
+        };
+        let mut resolver = CachedDnsResolver::new(
+            Box::new(backend),
+            false,
+            Duration::from_secs(60),
+            Duration::from_secs(30),
+            64,
+        );
+        let gh: IpAddr = "140.82.121.4".parse().unwrap();
+        let r = resolver.resolve(gh);
+        assert_eq!(r.hostname, None);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+}

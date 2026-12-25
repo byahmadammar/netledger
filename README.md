@@ -1,0 +1,309 @@
+# NetLedger v1
+
+**Local-first, strictly read-only Windows outbound connection logger in Rust — powered by Windows IP Helper APIs, Authenticode verification, SQLite, and a `ratatui` TUI.**
+
+[English](#english) · [العربية](#العربية)
+
+---
+
+## English
+
+### Overview
+
+**NetLedger** gives Windows users and security analysts clear, local-first visibility into outbound network activity per process—without kernel drivers, packet capture engines, cloud telemetry, or firewall tampering.
+
+Using only standard read-only Windows APIs, NetLedger continuously inspects active outbound TCPv4/TCPv6 sockets, resolves owning executables and their SHA-256 hashes, verifies embedded Authenticode and Windows Catalog signatures, learns a per-process baseline in a local SQLite ledger, raises deduplicated alerts on unfamiliar outbound destinations or binary changes, and exports filtered CSV, JSON, and NDJSON reports.
+
+### Strictly Read-Only Design (No Packet Driver Needed in v1)
+
+NetLedger v1 is built around a strict non-invasive guarantee:
+
+- **Zero kernel drivers:** No Npcap, WinPcap, WFP callouts, or NDIS filter drivers.
+- **Zero socket or firewall mutation:** Mutating APIs such as `SetTcpEntry` are never imported or invoked; NetLedger never blocks, resets, or alters live traffic.
+- **Zero elevation required:** Opens processes with `PROCESS_QUERY_LIMITED_INFORMATION` and falls back to read-only `CreateToolhelp32Snapshot` for protected/PPL system processes (marked cleanly as `AccessDenied`).
+- **Offline-safe signature verification:** `WinVerifyTrust` runs with `WTD_UI_NONE`, `WTD_REVOKE_NONE`, and `WTD_CACHE_ONLY_URL_RETRIEVAL` so NetLedger itself never triggers surprise OCSP/CRL outbound connections.
+- **Air-gap ready:** Reverse DNS uses local OS `getnameinfo` with a bounded positive/negative TTL cache and can be disabled completely with `--no-dns`.
+
+### Key Features
+
+| Capability | Implementation Details |
+|---|---|
+| **Outbound Connection Tracking** | `GetExtendedTcpTable` (`TCP_TABLE_OWNER_PID_ALL`, `AF_INET` & `AF_INET6`) with listener-aware outbound filtering (excludes `LISTEN`, `SYN_RCVD`, loopback by default, and accepted inbound server connections while retaining `SYN_SENT` and client-initiated sessions). |
+| **Process & Binary Verification** | `QueryFullProcessImageNameW`, streaming SHA-256 hashing cached by `(path, size, mtime)`, embedded `WinVerifyTrust` + Windows Catalog fallback (`CryptCATAdmin*`), and publisher Common Name extraction via `CryptQueryObject` / `CertGetNameStringW`. |
+| **Baseline Learning Engine** | Starts in `Learning` mode (default 24h, configurable or manually lockable), learns per-process destination rules, then transitions to `Monitoring` mode. Supports `domain_or_ip_port` (default, resilient to CDN IP rotation while protecting shared multi-tenant cloud suffixes like `cloudfront.net` / `amazonaws.com`), `host_or_ip_port`, and `exact_ip_port`. |
+| **Structured Anomaly Alerts** | Deduplicated alerts with cooldown windows for: `NewDestination`, `NewPort`, `NewProcess`, `UnsignedBinary`, `InvalidSignature` (tampered/revoked/untrusted), and `BinaryChanged` (SHA-256 drift or signature degradation on a baselined executable). |
+| **Local-First SQLite Ledger** | Embedded SQLite (`rusqlite` bundled, WAL mode, indexed queries, schema migrations, configurable event retention pruning). Default path: `%LOCALAPPDATA%\NetLedger\netledger.db`. |
+| **Interactive `ratatui` TUI** | High-contrast security console with 4 views (**Live**, **Alerts**, **Processes**, **Baseline**), real-time `/` filtering, `Enter` full metadata inspector, one-key alert triage (`t` trust into baseline, `a` acknowledge, `d` dismiss), `L` lock/learn toggle, and `e`/`E` instant CSV/JSON export. |
+| **CSV / JSON / NDJSON Export** | Export `connections`, `destinations`, `alerts`, `baseline`, or `processes` to file or stdout with process, remote, port, signature, time-range, open-only, and limit filters. |
+| **Cross-Platform Demo Mode** | Built-in `--demo` Windows workstation telemetry simulator (plus a read-only Linux `/proc/net/tcp` fallback for development) so you can explore the TUI and alert workflows anywhere. |
+
+### Architecture
+
+```text
++-----------------------------------------------------------------------------+
+|  Windows Read-Only Collection Layer (Zero Drivers, Zero Socket Mutation)    |
+|  - GetExtendedTcpTable (TCPv4 / TCPv6, listener-aware outbound filter)      |
+|  - OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION) + ToolHelp fallback       |
+|  - WinVerifyTrust + CryptCATAdmin* + CryptQueryObject + cached SHA-256      |
+|  - Local TTL-cached Reverse DNS (getnameinfo, optional --no-dns)            |
++-------------------------------------+---------------------------------------+
+                                      |
+                                      v
++-----------------------------------------------------------------------------+
+|  Polling & Baseline Engine (src/engine.rs, src/baseline.rs)                 |
+|  - Active socket session diffing (logs new sessions & state transitions)    |
+|  - Learning -> Monitoring lifecycle (auto-expiry or manual lock/resume)     |
+|  - Multi-tenant-safe registrable domain matching + binary change detection  |
+|  - Deduplicated alert generation with cooldowns                             |
++-------------------------------------+---------------------------------------+
+                                      |
+                                      v
++-----------------------------------------------------------------------------+
+|  Local SQLite WAL Ledger (src/store.rs)                                     |
+|  Tables: processes | destinations | connection_events | baseline_rules |    |
+|          alerts | app_meta | schema_migrations                              |
++------------------+-----------------------------+----------------------------+
+                   |                             |
+                   v                             v
+    +-----------------------------+   +----------------------------------+
+    |  Interactive ratatui TUI    |   |  CLI & Forensic Exporters        |
+    |  Live / Alerts / Procs /    |   |  watch / status / baseline /     |
+    |  Baseline + Inspector       |   |  alerts / export (CSV/JSON/NDJ)  |
+    +-----------------------------+   +----------------------------------+
+```
+
+### Build & Run
+
+#### Prerequisites
+- Rust `1.82+` (`rustup`, `cargo`). SQLite is statically bundled via `rusqlite`, so no external SQLite DLL is needed.
+
+#### Native Windows Build
+```powershell
+git clone https://github.com/byahmadammar/netledger.git
+cd netledger
+cargo build --release
+.\target\release\netledger.exe
+```
+
+#### Cross-Compile a Windows `.exe` from Linux
+```bash
+rustup target add x86_64-pc-windows-gnu
+sudo apt-get install -y gcc-mingw-w64-x86-64
+cargo build --release --target x86_64-pc-windows-gnu
+# Produces: target/x86_64-pc-windows-gnu/release/netledger.exe
+```
+
+#### Try Immediately in Demo Mode (Any OS)
+```bash
+cargo run -- --demo tui
+```
+
+### CLI Usage Examples
+
+```powershell
+# Launch interactive TUI (default subcommand)
+netledger
+
+# Launch TUI with a 2-hour initial learning window and strict IP+port baseline matching
+netledger --learn-hours 2 --scope exact_ip_port tui
+
+# Air-gapped headless monitoring with NDJSON output (zero DNS lookups)
+netledger --no-dns watch --json
+
+# Check database statistics and baseline mode
+netledger status
+
+# Lock the learned baseline immediately and switch to Monitoring mode
+netledger baseline lock
+
+# Resume learning for 30 minutes (preserves existing trusted rules)
+netledger baseline learn --minutes 30
+
+# Manually trust an outbound destination for a process
+netledger baseline trust --process "C:\Program Files\Git\usr\bin\ssh.exe" --remote github.com --port 22
+
+# Review and triage open alerts
+netledger alerts list
+netledger alerts trust 4
+netledger alerts ack 5
+netledger alerts dismiss 6
+
+# Export open alerts as pretty JSON
+netledger export --dataset alerts --format json --open-only --output alerts.json
+
+# Export all unsigned binary connections as CSV
+netledger export --dataset connections --format csv --signature unsigned --output unsigned_conns.csv
+
+# Stream destinations as NDJSON to stdout
+netledger export --dataset destinations --format ndjson --process chrome
+```
+
+### TUI Keyboard Shortcuts
+
+| Key | Action |
+|---|---|
+| `1` / `2` / `3` / `4` | Switch between **Live**, **Alerts**, **Processes**, and **Baseline** tabs |
+| `Tab` / `Shift+Tab` | Cycle next / previous tab |
+| `j` / `k` / `↑` / `↓` | Move selection up / down (`g`/`G` top/bottom, `PgUp`/`PgDn` jump 10) |
+| `Enter` | Open / close full **Detail Inspector** (exe path, SHA-256, signer, catalog, DNS, reason) |
+| `/` | Filter current tab (process, IP, hostname, signature status, alert kind/status) |
+| `Esc` | Close modal popup or clear active filter |
+| `t` | Trust selected alert (or live connection) and promote it into the baseline |
+| `a` / `d` | Acknowledge (`a`) or Dismiss (`d`) the selected alert on the **Alerts** tab |
+| `x` | Remove the selected rule on the **Baseline** tab |
+| `L` | Toggle **Learning** ↔ **Monitoring** mode (locks baseline immediately or resumes 1h learning) |
+| `e` / `E` | Export active tab dataset to **CSV** (`e`) or **JSON** (`E`) in `--export-dir` |
+| `Space` / `r` | Pause/resume live polling (`Space`) or trigger immediate refresh (`r`) |
+| `?` / `q` | Toggle keyboard help overlay (`?`) or quit (`q` / `Ctrl+C`) |
+
+### Testing & Code Quality
+
+```bash
+# Run all unit and integration tests (including headless ratatui TestBackend tests)
+cargo test
+
+# Lint with zero warnings on native target
+cargo clippy --all-targets -- -D warnings
+
+# Lint Windows IP Helper & WinTrust code from Linux
+cargo clippy --target x86_64-pc-windows-gnu --all-targets -- -D warnings
+```
+
+### Known v1 Limitations & Roadmap
+
+Because NetLedger v1 is strictly read-only with no kernel driver or ETW session:
+1. **Short-lived TCP connections** that open and close entirely between two poll intervals (default `1000ms`, tunable down to `100ms` via `--poll-ms`) may not be captured.
+2. **UDP remote endpoints** are not exposed by Windows `GetExtendedUdpTable` (only local bound sockets and PIDs are available without ETW/WFP), so outbound destination logging focuses accurately on TCPv4/TCPv6 rather than fabricating UDP peer data.
+3. **Protected / PPL system processes** (e.g., `System` PID 4 or EDR services) may deny `OpenProcess` when running without administrator privileges; NetLedger resolves their name via read-only ToolHelp snapshots and marks signature status as `AccessDenied`.
+
+Planned for future versions: optional opt-in Windows ETW (`Microsoft-Windows-Kernel-Network`) collector for sub-millisecond TCP/UDP events, DNS query correlation via ETW (`Microsoft-Windows-DNS-Client`), and signed Windows MSI/winget releases.
+
+---
+
+<a id="العربية"></a>
+<div dir="rtl">
+
+## العربية
+
+### نظرة عامة
+
+**NetLedger** هي أداة محلية بالكامل (Local-First) ومخصّصة للقراءة فقط (Strictly Read-Only) مكتوبة بلغة **Rust** لتسجيل ومراقبة الاتصالات الصادرة على نظام **Windows** لكل عملية على حدة، وذلك باستخدام واجهات **Windows IP Helper APIs** وقاعدة بيانات **SQLite** وواجهة طرفية تفاعلية مبنية على **ratatui** — دون الحاجة لأي تعريف نواة (Kernel/Packet Driver) أو تعديل على جدار الحماية أو إرسال أي بيانات خارج الجهاز.
+
+تراقب الأداة اتصالات TCP الصادرة (IPv4 و IPv6)، وتحدد المسار الكامل للملف التنفيذي وبصمته الرقمية (**SHA-256**)، وتتحقق من حالة التوقيع الرقمي (**Authenticode** و **Windows Catalog**)، ثم تتعلم تلقائيًا سلوك الاتصالات المعتاد لكل برنامج (**Baseline**) وتُطلق تنبيهات فورية عند ظهور وجهات أو منافذ غريبة أو عمليات غير موقّعة أو عند تغيّر بصمة ملف تنفيذي موثوق، مع دعم التصدير إلى **CSV** و **JSON** و **NDJSON**.
+
+### ضمان القراءة فقط بالكامل (بدون تعريف حزم في الإصدار v1)
+
+صُمّم الإصدار الأول من NetLedger ليكون آمنًا وغير تدخّلي بنسبة 100%:
+
+- **بدون أي تعريفات نواة:** لا يعتمد على Npcap أو WinPcap أو WFP Callouts أو أي محرك التقاط حزم.
+- **لا تعديل على الشبكة أو الجدار الناري:** لا يتم استدعاء أي واجهة قادرة على إنهاء الاتصالات (مثل `SetTcpEntry`)، والأداة تراقب فقط دون حظر أو تعديل حركة المرور.
+- **لا يتطلب صلاحيات المسؤول (Administrator):** يستخدم أقل صلاحية قراءة (`PROCESS_QUERY_LIMITED_INFORMATION`) مع بديل للقراءة فقط عبر `CreateToolhelp32Snapshot` لعرض أسماء العمليات المحمية بأمان وتصنيف توقيعها كـ `AccessDenied`.
+- **تحقق آمن دون اتصال خارجي إضافي:** يعمل `WinVerifyTrust` مع أعلام `WTD_UI_NONE` و `WTD_REVOKE_NONE` و `WTD_CACHE_ONLY_URL_RETRIEVAL` حتى لا تتسبب الأداة نفسها في طلبات OCSP/CRL صادرة غير متوقعة.
+- **دعم العمل المعزول (Air-Gapped):** يستخدم DNS العكسي المحلي للنظام مع ذاكرة تخزين مؤقت محدودة بمدة صلاحية (TTL)، ويمكن تعطيله تمامًا عبر الخيار `--no-dns`.
+
+### المزايا الرئيسية
+
+| الميزة | التفاصيل التقنية |
+|---|---|
+| **رصد الاتصالات الصادرة لكل عملية** | قراءة جداول TCPv4 و TCPv6 عبر `GetExtendedTcpTable` مع فرز دقيق يستبعد منافذ الاستماع (`LISTEN`) والاتصالات الواردة المقبولة و `SYN_RCVD`، ويركز على الاتصالات الصادرة الفعلية. |
+| **التحقق من التوقيع الرقمي وبصمة الملف** | استخراج مسار الملف التنفيذي عبر `QueryFullProcessImageNameW`، وحساب بصمة `SHA-256` مع التخزين المؤقت حسب حجم الملف ووقت تعديله، والتحقق عبر `WinVerifyTrust` وكتالوجات ويندوز (`CryptCATAdmin*`)، واستخراج اسم الناشر (Signer CN). |
+| **تعلّم خط الأساس التلقائي (Baseline Learning)** | تبدأ الأداة بوضع **التعلّم (`Learning`)** لمدة قابلة للتخصيص (افتراضيًا 24 ساعة أو قفل يدوي فوري)، ثم تنتقل إلى وضع **المراقبة (`Monitoring`)** مع نطاق مطابقة ذكي للنطاقات يحمي من تغيّر عناوين IP لشبكات CDN دون التعميم الخطر على نطاقات الاستضافة المشتركة مثل `cloudfront.net` و `amazonaws.com`. |
+| **نظام تنبيهات منظم بدون إزعاج مكرر** | يولّد تنبيهات مجمّعة (مع فترة تهدئة Cooldown) لحالات: وجهة جديدة (`NewDestination`)، منفذ جديد (`NewPort`)، عملية جديدة (`NewProcess`)، ملف غير موقّع (`UnsignedBinary`)، توقيع تالف أو غير موثوق (`InvalidSignature`)، وتغيّر بصمة أو تراجع توقيع ملف موثوق سابقًا (`BinaryChanged`). |
+| **سجل محلي سريع بقاعدة SQLite WAL** | قاعدة بيانات محلية مدمجة في `%LOCALAPPDATA%\NetLedger\netledger.db` بنمط `WAL` وفهارس سريعة وترحيل تلقائي للمخطط وتنظيف دوري للأحداث القديمة. |
+| **واجهة طرفية تفاعلية (`ratatui` TUI)** | أربعة تبويبات (**الاتصالات الحية Live**، **التنبيهات Alerts**، **العمليات والتوقيعات Processes**، **قواعد خط الأساس Baseline**) مع تصفية فورية (`/`)، ونافذة فحص تفصيلي (`Enter`)، واعتماد أو إقرار التنبيهات بضغطة زر (`t` / `a` / `d`)، وتصدير سريع (`e` / `E`). |
+| **التصدير إلى CSV و JSON و NDJSON** | تصدير أي جدول (`connections`، `destinations`، `alerts`، `baseline`، `processes`) مع فلاتر حسب العملية، العنوان البعيد، المنفذ، حالة التوقيع، النطاق الزمني، أو التنبيهات المفتوحة فقط. |
+| **وضع المحاكاة (`--demo`)** | بيئة محاكاة واقعية لمحطة عمل Windows تتيح تجربة التعلّم والتنبيهات والواجهة الطرفية والتصدير فورًا على أي نظام تشغيل. |
+
+### البناء والتشغيل على نظام Windows
+
+</div>
+
+```powershell
+# المتطلبات: Rust 1.82+ (قاعدة بيانات SQLite مدمجة تلقائيًا دون ملفات DLL إضافية)
+cargo build --release
+.\target\release\netledger.exe
+```
+
+<div dir="rtl">
+
+#### التشغيل الفوري في وضع المحاكاة (`--demo`)
+
+</div>
+
+```bash
+cargo run -- --demo tui
+```
+
+<div dir="rtl">
+
+### أمثلة لأوامر سطر الأوامر (CLI)
+
+</div>
+
+```powershell
+# فتح الواجهة الطرفية التفاعلية (الأمر الافتراضي)
+netledger
+
+# تشغيل المراقبة في الخلفية بصيغة NDJSON بدون استعلامات DNS
+netledger --no-dns watch --json
+
+# عرض ملخص الحالة والإحصاءات
+netledger status
+
+# قفل خط الأساس والانتقال الفوري إلى وضع المراقبة
+netledger baseline lock
+
+# استئناف التعلّم لمدة 30 دقيقة مع الاحتفاظ بالقواعد السابقة
+netledger baseline learn --minutes 30
+
+# إضافة وجهة موثوقة يدويًا لعملية محددة
+netledger baseline trust --process "C:\Program Files\Git\usr\bin\ssh.exe" --remote github.com --port 22
+
+# استعراض التنبيهات المفتوحة والتعامل معها
+netledger alerts list
+netledger alerts trust 4
+netledger alerts ack 5
+
+# تصدير التنبيهات المفتوحة بصيغة JSON
+netledger export --dataset alerts --format json --open-only --output alerts.json
+
+# تصدير اتصالات الملفات غير الموقّعة بصيغة CSV
+netledger export --dataset connections --format csv --signature unsigned --output unsigned_conns.csv
+```
+
+<div dir="rtl">
+
+### اختصارات الواجهة الطرفية (TUI)
+
+| الاختصار | الوظيفة |
+|---|---|
+| `1` / `2` / `3` / `4` | التنقل بين تبويبات: الاتصالات الحية، التنبيهات، العمليات، وخط الأساس |
+| `Tab` / `Shift+Tab` | التبديل إلى التبويب التالي أو السابق |
+| `j` / `k` / `↑` / `↓` | تحريك المؤشر للأعلى والأسفل (`g`/`G` للبداية والنهاية) |
+| `Enter` | عرض التفاصيل الكاملة (المسار، بصمة SHA-256، الناشر، DNS، سبب التنبيه) |
+| `/` | فتح شريط البحث والتصفية الفورية (`Esc` لإلغاء التصفية أو إغلاق النافذة) |
+| `t` | الوثوق بالتنبيه أو الاتصال المحدد وترقيته مباشرةً إلى خط الأساس |
+| `a` / `d` | تأكيد الاطلاع (`a`) أو تجاهل (`d`) التنبيه المحدد |
+| `x` | حذف قاعدة من تبويب خط الأساس (`Baseline`) |
+| `L` | التبديل بين وضع التعلّم (`Learning`) ووضع المراقبة (`Monitoring`) |
+| `e` / `E` | تصدير بيانات التبويب الحالي فورًا إلى `CSV` (`e`) أو `JSON` (`E`) |
+| `Space` / `r` | إيقاف/استئناف التحديث الحي (`Space`) أو التحديث الفوري (`r`) |
+| `?` / `q` | عرض دليل الاختصارات (`?`) أو الخروج من البرنامج (`q`) |
+
+### القيود المعروفة في الإصدار الأول (v1) وخارطة الطريق
+
+نظرًا لالتزام الإصدار الأول بالقراءة فقط دون أي تعريف نواة:
+
+1. **الاتصالات القصيرة جدًا** التي تبدأ وتُغلق بالكامل بين دورتَي فحص (الافتراضي `1000ms` ويمكن خفضه حتى `100ms` عبر `--poll-ms`) قد لا تظهر في اللقطة الدورية.
+2. **اتصالات UDP البعيدة** لا توفر واجهة `GetExtendedUdpTable` في Windows عناوين الطرف البعيد لها (تُظهر المنافذ المحلية فقط)، لذا يركز سجل الوجهات الصادرة بدقة على اتصالات TCPv4/TCPv6 دون افتراض بيانات غير دقيقة.
+3. **العمليات المحمية في النظام** (مثل `System` أو خدمات الحماية PPL) قد ترفض `OpenProcess` دون صلاحيات مسؤول؛ وتتعامل NetLedger معها بسلاسة عبر عرض اسمها وتصنيف توقيعها كـ `AccessDenied`.
+
+في الإصدارات القادمة: خيار متقدم اختياري للرصد عبر Windows ETW لالتقاط اتصالات TCP/UDP فائقة القِصر وربط استعلامات DNS المحلية مباشرةً بالعمليات.
+
+</div>
+
+---
+
+## License
+
+MIT License — see [LICENSE](LICENSE).
