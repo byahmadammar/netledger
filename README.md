@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-1.82%2B-orange?style=for-the-badge&logo=rust&logoColor=white" alt="Rust 1.82+" /></a>
+  <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-1.89%2B-orange?style=for-the-badge&logo=rust&logoColor=white" alt="Rust 1.89+" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow?style=for-the-badge" alt="License: MIT" /></a>
   <a href="https://github.com/byahmadammar/netledger/actions"><img src="https://img.shields.io/github/actions/workflow/status/byahmadammar/netledger/ci.yml?style=for-the-badge&label=CI" alt="CI Status" /></a>
   <a href="#strictly-read-only-design-no-packet-driver-needed-in-v1"><img src="https://img.shields.io/badge/Mode-Read--Only%20%C2%B7%20No%20Driver-0ea5e9?style=for-the-badge" alt="Strictly Read-Only, No Driver" /></a>
@@ -37,7 +37,8 @@ NetLedger v1 is built around a strict non-invasive guarantee:
 - **Zero socket or firewall mutation:** Mutating APIs such as `SetTcpEntry` are never imported or invoked; NetLedger never blocks, resets, or alters live traffic.
 - **Zero elevation required:** Opens processes with `PROCESS_QUERY_LIMITED_INFORMATION` and falls back to read-only `CreateToolhelp32Snapshot` for protected/PPL system processes (marked cleanly as `AccessDenied`).
 - **Offline-safe signature verification:** `WinVerifyTrust` runs with `WTD_UI_NONE`, `WTD_REVOKE_NONE`, and `WTD_CACHE_ONLY_URL_RETRIEVAL` so NetLedger itself never triggers surprise OCSP/CRL outbound connections.
-- **Air-gap ready:** Reverse DNS uses local OS `getnameinfo` with a bounded positive/negative TTL cache and can be disabled completely with `--no-dns`.
+- **Air-gap ready & DNS privacy:** Live reverse DNS calls OS `getnameinfo` (which sends outbound PTR queries to the system resolver for public IPs while skipping private/RFC1918/link-local IPs by default to prevent LAN LLMNR/mDNS leaks). Pass `--no-dns` for strict zero-outbound-packet operation.
+- **Data minimization & local retention:** SQLite runs with `PRAGMA secure_delete = ON` and owner-only permissions on Unix; configure event retention via `--retention-days <N>`, securely wipe history with `netledger purge --older-than-days <N>` or `netledger purge --all` (WAL truncate + `VACUUM`), and scrub usernames/local IPs/private endpoints when sharing reports via `netledger export --redact`.
 
 ### Key Features
 
@@ -90,7 +91,7 @@ NetLedger v1 is built around a strict non-invasive guarantee:
 ### Build & Run
 
 #### Prerequisites
-- Rust `1.82+` (`rustup`, `cargo`). SQLite is statically bundled via `rusqlite`, so no external SQLite DLL is needed.
+- Rust `1.89+` (`rustup`, `cargo`). SQLite is statically bundled via `rusqlite`, so no external SQLite DLL is needed.
 
 #### Native Windows Build
 ```powershell
@@ -202,7 +203,7 @@ Planned for future versions: optional opt-in Windows ETW (`Microsoft-Windows-Ker
 
 ### نظرة عامة
 
-**NetLedger** هي أداة محلية بالكامل (Local-First) ومخصّصة للقراءة فقط (Strictly Read-Only) مكتوبة بلغة **Rust** لتسجيل ومراقبة الاتصالات الصادرة على نظام **Windows** لكل عملية على حدة، وذلك باستخدام واجهات **Windows IP Helper APIs** وقاعدة بيانات **SQLite** وواجهة طرفية تفاعلية مبنية على **ratatui** — دون الحاجة لأي تعريف نواة (Kernel/Packet Driver) أو تعديل على جدار الحماية أو إرسال أي بيانات خارج الجهاز.
+**NetLedger** هي أداة محلية بالكامل (Local-First) ومخصّصة للقراءة فقط (Strictly Read-Only) مكتوبة بلغة **Rust** لتسجيل ومراقبة الاتصالات الصادرة على نظام **Windows** لكل عملية على حدة، وذلك باستخدام واجهات **Windows IP Helper APIs** وقاعدة بيانات **SQLite** وواجهة طرفية تفاعلية مبنية على **ratatui** — دون الحاجة لأي تعريف نواة (Kernel/Packet Driver) أو تعديل على جدار الحماية أو أي قياس عن بُعد (Telemetry).
 
 تراقب الأداة اتصالات TCP الصادرة (IPv4 و IPv6)، وتحدد المسار الكامل للملف التنفيذي وبصمته الرقمية (**SHA-256**)، وتتحقق من حالة التوقيع الرقمي (**Authenticode** و **Windows Catalog**)، ثم تتعلم تلقائيًا سلوك الاتصالات المعتاد لكل برنامج (**Baseline**) وتُطلق تنبيهات فورية عند ظهور وجهات أو منافذ غريبة أو عمليات غير موقّعة أو عند تغيّر بصمة ملف تنفيذي موثوق، مع دعم التصدير إلى **CSV** و **JSON** و **NDJSON**.
 
@@ -214,7 +215,7 @@ Planned for future versions: optional opt-in Windows ETW (`Microsoft-Windows-Ker
 - **لا تعديل على الشبكة أو الجدار الناري:** لا يتم استدعاء أي واجهة قادرة على إنهاء الاتصالات (مثل `SetTcpEntry`)، والأداة تراقب فقط دون حظر أو تعديل حركة المرور.
 - **لا يتطلب صلاحيات المسؤول (Administrator):** يستخدم أقل صلاحية قراءة (`PROCESS_QUERY_LIMITED_INFORMATION`) مع بديل للقراءة فقط عبر `CreateToolhelp32Snapshot` لعرض أسماء العمليات المحمية بأمان وتصنيف توقيعها كـ `AccessDenied`.
 - **تحقق آمن دون اتصال خارجي إضافي:** يعمل `WinVerifyTrust` مع أعلام `WTD_UI_NONE` و `WTD_REVOKE_NONE` و `WTD_CACHE_ONLY_URL_RETRIEVAL` حتى لا تتسبب الأداة نفسها في طلبات OCSP/CRL صادرة غير متوقعة.
-- **دعم العمل المعزول (Air-Gapped):** يستخدم DNS العكسي المحلي للنظام مع ذاكرة تخزين مؤقت محدودة بمدة صلاحية (TTL)، ويمكن تعطيله تمامًا عبر الخيار `--no-dns`.
+- **دعم العمل المعزول وخصوصية DNS:** يرسل DNS العكسي عبر `getnameinfo` استعلامات PTR إلى خادم DNS الخاص بالنظام للعناوين العامة فقط (مع تخطّي عناوين الشبكة الخاصة/المحلية افتراضيًا لمنع بث LLMNR/mDNS)، ويمكن تعطيله تمامًا عبر الخيار `--no-dns` لضمان صفر حزم صادرة. كما يدعم `netledger purge` لحذف السجل بأمان و `netledger export --redact` لتنقيح التقارير قبل مشاركتها.
 
 ### المزايا الرئيسية
 
@@ -234,7 +235,7 @@ Planned for future versions: optional opt-in Windows ETW (`Microsoft-Windows-Ker
 </div>
 
 ```powershell
-# المتطلبات: Rust 1.82+ (قاعدة بيانات SQLite مدمجة تلقائيًا دون ملفات DLL إضافية)
+# المتطلبات: Rust 1.89+ (قاعدة بيانات SQLite مدمجة تلقائيًا دون ملفات DLL إضافية)
 cargo build --release
 .\target\release\netledger.exe
 ```

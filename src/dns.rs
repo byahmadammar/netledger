@@ -68,17 +68,31 @@ impl ReverseDnsBackend for StaticDnsBackend {
 }
 
 /// Native OS reverse-DNS backend backed by `getnameinfo(..., NI_NAMEREQD)`.
+///
+/// By default, private/RFC1918/link-local/loopback addresses are skipped to prevent
+/// leaking internal IPs to upstream resolvers or emitting LAN LLMNR/mDNS broadcasts.
 #[derive(Debug, Default)]
-pub struct SystemDnsBackend;
+pub struct SystemDnsBackend {
+    allow_private_ptr: bool,
+}
 
 impl SystemDnsBackend {
     pub const fn new() -> Self {
-        Self
+        Self {
+            allow_private_ptr: false,
+        }
+    }
+
+    pub const fn with_private_ptr(allow_private_ptr: bool) -> Self {
+        Self { allow_private_ptr }
     }
 }
 
 impl ReverseDnsBackend for SystemDnsBackend {
     fn lookup_ptr(&self, ip: IpAddr) -> Option<String> {
+        if !self.allow_private_ptr && crate::config::is_private_or_local_ip(ip) {
+            return None;
+        }
         os_reverse_lookup(ip)
     }
 }
@@ -87,6 +101,7 @@ impl ReverseDnsBackend for SystemDnsBackend {
 struct CacheEntry {
     resolved: ResolvedHost,
     expires_at: Instant,
+    last_used: u64,
 }
 
 /// Local TTL-cached reverse DNS resolver wrapping any `ReverseDnsBackend`.
@@ -97,6 +112,7 @@ pub struct CachedDnsResolver {
     positive_ttl: Duration,
     negative_ttl: Duration,
     capacity: usize,
+    access_seq: u64,
     cache: HashMap<IpAddr, CacheEntry>,
 }
 
@@ -114,6 +130,7 @@ impl CachedDnsResolver {
             positive_ttl,
             negative_ttl,
             capacity: capacity.max(16),
+            access_seq: 0,
             cache: HashMap::new(),
         }
     }
@@ -138,8 +155,10 @@ impl CachedDnsResolver {
             return ResolvedHost::default();
         }
         let now = Instant::now();
-        if let Some(entry) = self.cache.get(&ip) {
+        if let Some(entry) = self.cache.get_mut(&ip) {
             if entry.expires_at > now {
+                self.access_seq = self.access_seq.wrapping_add(1);
+                entry.last_used = self.access_seq;
                 return entry.resolved.clone();
             }
         }
@@ -160,11 +179,13 @@ impl CachedDnsResolver {
 
         let resolved = ResolvedHost { hostname, domain };
         self.evict_if_full(now);
+        self.access_seq = self.access_seq.wrapping_add(1);
         self.cache.insert(
             ip,
             CacheEntry {
                 resolved: resolved.clone(),
                 expires_at: now + ttl,
+                last_used: self.access_seq,
             },
         );
         resolved
@@ -181,7 +202,16 @@ impl CachedDnsResolver {
         }
         self.cache.retain(|_, entry| entry.expires_at > now);
         if self.cache.len() >= self.capacity {
-            self.cache.clear();
+            let evict_count = (self.capacity / 4).max(1).min(self.cache.len());
+            let mut order: Vec<(u64, IpAddr)> = self
+                .cache
+                .iter()
+                .map(|(&ip, entry)| (entry.last_used, ip))
+                .collect();
+            order.select_nth_unstable_by_key(evict_count - 1, |&(seq, _)| seq);
+            for &(_, ip) in &order[..evict_count] {
+                self.cache.remove(&ip);
+            }
         }
     }
 }
@@ -401,5 +431,28 @@ mod tests {
         let r = resolver.resolve(gh);
         assert_eq!(r.hostname, None);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn system_dns_skips_private_and_local_ips_by_default() {
+        let backend = SystemDnsBackend::new();
+        for addr in [
+            "127.0.0.1",
+            "10.0.0.5",
+            "192.168.1.10",
+            "172.16.0.4",
+            "169.254.1.2",
+            "100.64.0.1",
+            "::1",
+            "fe80::1",
+            "fd00::1",
+        ] {
+            let ip: IpAddr = addr.parse().unwrap();
+            assert_eq!(
+                backend.lookup_ptr(ip),
+                None,
+                "private/local IP {addr} must not trigger OS PTR lookup by default"
+            );
+        }
     }
 }

@@ -11,7 +11,7 @@ use crate::model::{
     ConnectionState, ObservedConnection, OperatingMode, SignatureStatus, SocketTuple,
 };
 use crate::platform::{ConnectionCollector, PlatformError, ProcessInspector};
-use crate::store::{AlertOutcome, Store, StoreError, StoreResult};
+use crate::store::{AlertOutcome, Store, StoreError};
 use chrono::{DateTime, Utc};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -128,13 +128,8 @@ impl Engine {
     pub fn poll_at(&mut self, now: DateTime<Utc>) -> EngineResult<PollReport> {
         let raw_conns = self.collector.collect_outbound(&self.config)?;
 
-        let mut seen_tuples: HashSet<SocketTuple> = HashSet::with_capacity(raw_conns.len());
-        let mut active_connections = Vec::with_capacity(raw_conns.len());
-        let mut new_sessions = 0usize;
-        let mut new_alert_ids = Vec::new();
-        let mut auto_locked_baseline = false;
-
-        // Inspect each unique PID once per poll cycle.
+        // Inspect each unique PID and resolve DNS before opening a SQLite write transaction
+        // so slow OS/network calls never hold database locks.
         let mut pid_cache = HashMap::new();
         for raw in &raw_conns {
             pid_cache
@@ -142,10 +137,10 @@ impl Engine {
                 .or_insert_with(|| self.inspector.inspect(raw.pid));
         }
 
+        let mut prepared: Vec<(SocketTuple, ObservedConnection)> =
+            Vec::with_capacity(raw_conns.len());
         for raw in raw_conns {
             let tuple = SocketTuple::from(&raw);
-            seen_tuples.insert(tuple.clone());
-
             let proc_info = pid_cache
                 .get(&raw.pid)
                 .cloned()
@@ -172,79 +167,128 @@ impl Engine {
                 remote_port: raw.remote_port,
                 state: raw.state,
             };
-
-            let (should_eval, record_event, first_seen, poll_hits) =
-                if let Some(session) = self.active_sessions.get_mut(&tuple) {
-                    session.poll_hits = session.poll_hits.saturating_add(1);
-                    let state_changed = session.last_state != obs.state;
-                    let stale_refresh = now
-                        .signed_duration_since(session.last_persisted_at)
-                        .num_seconds()
-                        >= 30;
-                    session.last_state = obs.state;
-                    if state_changed || stale_refresh {
-                        session.last_persisted_at = now;
-                        (
-                            true,
-                            state_changed,
-                            session.first_seen_at,
-                            session.poll_hits,
-                        )
-                    } else {
-                        (false, false, session.first_seen_at, session.poll_hits)
-                    }
-                } else {
-                    new_sessions += 1;
-                    self.active_sessions.insert(
-                        tuple.clone(),
-                        TrackedSession {
-                            last_state: obs.state,
-                            first_seen_at: now,
-                            last_persisted_at: now,
-                            poll_hits: 1,
-                            is_baselined: false,
-                            has_alert: false,
-                        },
-                    );
-                    (true, true, now, 1)
-                };
-
-            let (is_baselined, has_alert) = if should_eval {
-                let outcome = evaluate_and_record(&self.store, &self.config, &obs, record_event)?;
-                if outcome.auto_locked {
-                    auto_locked_baseline = true;
-                }
-                let mut raised_any = false;
-                for alert_out in outcome.alerts {
-                    raised_any = true;
-                    if let AlertOutcome::Created(id) = alert_out {
-                        new_alert_ids.push(id);
-                    }
-                }
-                if let Some(session) = self.active_sessions.get_mut(&tuple) {
-                    session.is_baselined = outcome.is_baselined;
-                    session.has_alert = raised_any || !outcome.is_baselined;
-                }
-                (outcome.is_baselined, raised_any || !outcome.is_baselined)
-            } else if let Some(session) = self.active_sessions.get(&tuple) {
-                (session.is_baselined, session.has_alert)
-            } else {
-                (false, false)
-            };
-
-            active_connections.push(LiveConnection {
-                observation: obs,
-                is_baselined,
-                has_alert,
-                first_seen_in_session: first_seen,
-                poll_hits,
-            });
+            prepared.push((tuple, obs));
         }
 
-        // Remove sockets that disappeared since the previous snapshot.
-        let before = self.active_sessions.len();
-        self.active_sessions.retain(|k, _| seen_tuples.contains(k));
-        let closed_sessions = before.saturating_sub(self.active_sessions.len());
+        // Stage session mutations and execute all DB writes for this poll tick atomically so a
+        // mid-tick DB error or crash cannot leave partial rows or desynchronized RAM state.
+        let mut staged_sessions = self.active_sessions.clone();
+        let mut staged_last_prune_at = self.last_prune_at;
+        let config = &self.config;
+
+        let (
+            mut active_connections,
+            new_sessions,
+            closed_sessions,
+            new_alert_ids,
+            auto_locked_baseline,
+            mode,
+        ) = self.store.with_savepoint(|store| -> EngineResult<_> {
+            let mut seen_tuples: HashSet<SocketTuple> = HashSet::with_capacity(prepared.len());
+            let mut active_connections = Vec::with_capacity(prepared.len());
+            let mut new_sessions = 0usize;
+            let mut new_alert_ids = Vec::new();
+            let mut auto_locked_baseline = false;
+
+            for (tuple, obs) in prepared {
+                seen_tuples.insert(tuple.clone());
+
+                let (should_eval, record_event, first_seen, poll_hits) =
+                    if let Some(session) = staged_sessions.get_mut(&tuple) {
+                        session.poll_hits = session.poll_hits.saturating_add(1);
+                        let state_changed = session.last_state != obs.state;
+                        let stale_refresh = now
+                            .signed_duration_since(session.last_persisted_at)
+                            .num_seconds()
+                            >= 30;
+                        session.last_state = obs.state;
+                        if state_changed || stale_refresh {
+                            session.last_persisted_at = now;
+                            (
+                                true,
+                                state_changed,
+                                session.first_seen_at,
+                                session.poll_hits,
+                            )
+                        } else {
+                            (false, false, session.first_seen_at, session.poll_hits)
+                        }
+                    } else {
+                        new_sessions += 1;
+                        staged_sessions.insert(
+                            tuple.clone(),
+                            TrackedSession {
+                                last_state: obs.state,
+                                first_seen_at: now,
+                                last_persisted_at: now,
+                                poll_hits: 1,
+                                is_baselined: false,
+                                has_alert: false,
+                            },
+                        );
+                        (true, true, now, 1)
+                    };
+
+                let (is_baselined, has_alert) = if should_eval {
+                    let outcome = evaluate_and_record(store, config, &obs, record_event)?;
+                    if outcome.auto_locked {
+                        auto_locked_baseline = true;
+                    }
+                    let mut raised_any = false;
+                    for alert_out in outcome.alerts {
+                        raised_any = true;
+                        if let AlertOutcome::Created(id) = alert_out {
+                            new_alert_ids.push(id);
+                        }
+                    }
+                    if let Some(session) = staged_sessions.get_mut(&tuple) {
+                        session.is_baselined = outcome.is_baselined;
+                        session.has_alert = raised_any || !outcome.is_baselined;
+                    }
+                    (outcome.is_baselined, raised_any || !outcome.is_baselined)
+                } else if let Some(session) = staged_sessions.get(&tuple) {
+                    (session.is_baselined, session.has_alert)
+                } else {
+                    (false, false)
+                };
+
+                active_connections.push(LiveConnection {
+                    observation: obs,
+                    is_baselined,
+                    has_alert,
+                    first_seen_in_session: first_seen,
+                    poll_hits,
+                });
+            }
+
+            // Remove sockets that disappeared since the previous snapshot.
+            let before = staged_sessions.len();
+            staged_sessions.retain(|k, _| seen_tuples.contains(k));
+            let closed_sessions = before.saturating_sub(staged_sessions.len());
+
+            if let Some(days) = config.retention_days {
+                let due = staged_last_prune_at
+                    .is_none_or(|prev| now.signed_duration_since(prev).num_hours() >= 6);
+                if due {
+                    let cutoff = now - chrono::Duration::days(i64::from(days));
+                    let _ = store.prune_events_before(cutoff)?;
+                    staged_last_prune_at = Some(now);
+                }
+            }
+
+            let mode = store.baseline_state()?.mode;
+            Ok((
+                active_connections,
+                new_sessions,
+                closed_sessions,
+                new_alert_ids,
+                auto_locked_baseline,
+                mode,
+            ))
+        })?;
+
+        self.active_sessions = staged_sessions;
+        self.last_prune_at = staged_last_prune_at;
 
         // Sort live connections: unbaselined/alerted first, then suspicious signatures, then name.
         active_connections.sort_by(|a, b| {
@@ -260,9 +304,6 @@ impl Engine {
                 .then_with(|| a.observation.remote_port.cmp(&b.observation.remote_port))
         });
 
-        self.maybe_prune_old_events(now)?;
-
-        let mode = self.store.baseline_state()?.mode;
         Ok(PollReport {
             observed_at: now,
             mode,
@@ -272,21 +313,6 @@ impl Engine {
             new_alert_ids,
             auto_locked_baseline,
         })
-    }
-
-    fn maybe_prune_old_events(&mut self, now: DateTime<Utc>) -> StoreResult<()> {
-        let Some(days) = self.config.retention_days else {
-            return Ok(());
-        };
-        let due = self
-            .last_prune_at
-            .is_none_or(|prev| now.signed_duration_since(prev).num_hours() >= 6);
-        if due {
-            let cutoff = now - chrono::Duration::days(i64::from(days));
-            let _ = self.store.prune_events_before(cutoff)?;
-            self.last_prune_at = Some(now);
-        }
-        Ok(())
     }
 }
 

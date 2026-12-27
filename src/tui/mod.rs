@@ -21,21 +21,30 @@ use std::io;
 use std::time::{Duration, Instant};
 
 /// Guard that guarantees terminal restoration on normal exit or panic.
-struct TerminalGuard;
+struct TerminalGuard {
+    alt_screen_entered: bool,
+}
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        if self.alt_screen_entered {
+            let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
+        } else {
+            let _ = execute!(io::stdout(), crossterm::cursor::Show);
+        }
     }
 }
 
 /// Launches the interactive NetLedger ratatui TUI until the user quits (`q` / `Ctrl+C`).
 pub fn run_tui(engine: &mut Engine) -> Result<()> {
     enable_raw_mode()?;
+    let mut guard = TerminalGuard {
+        alt_screen_entered: false,
+    };
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
-    let _guard = TerminalGuard;
+    guard.alt_screen_entered = true;
 
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;

@@ -38,6 +38,15 @@ pub fn evaluate_and_record(
     obs: &ObservedConnection,
     record_event: bool,
 ) -> StoreResult<EvaluationOutcome> {
+    store.with_savepoint(|store| evaluate_and_record_inner(store, config, obs, record_event))
+}
+
+fn evaluate_and_record_inner(
+    store: &Store,
+    config: &Config,
+    obs: &ObservedConnection,
+    record_event: bool,
+) -> StoreResult<EvaluationOutcome> {
     let mut state = store.baseline_state()?;
     let mut auto_locked = false;
 

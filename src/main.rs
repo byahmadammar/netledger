@@ -5,7 +5,10 @@ use netledger::baseline::{lock_baseline, start_learning, trust_manual_destinatio
 use netledger::config::Config;
 use netledger::dns::{CachedDnsResolver, StaticDnsBackend};
 use netledger::engine::Engine;
-use netledger::export::{export_to_path, export_to_writer, ExportDataset, ExportFormat};
+use netledger::export::{
+    export_to_path_with_options, export_to_writer_with_options, ExportDataset, ExportFormat,
+    ExportOptions,
+};
 use netledger::model::{
     canonical_process_key, AlertStatus, BaselineScope, Protocol, QueryFilter, SignatureStatus,
 };
@@ -59,6 +62,10 @@ struct Cli {
     #[arg(long, global = true)]
     no_unsigned_alert: bool,
 
+    /// Event retention window in days (0 disables automatic pruning; default 90).
+    #[arg(long, default_value_t = 90, global = true)]
+    retention_days: u32,
+
     /// Run with simulated Windows workstation telemetry (no OS network access required).
     #[arg(long, global = true)]
     demo: bool,
@@ -81,6 +88,8 @@ enum Command {
     },
     /// Export ledger tables to CSV, JSON, or NDJSON.
     Export(ExportArgs),
+    /// Securely purge historical connection events, alerts, and destinations and vacuum SQLite.
+    Purge(PurgeArgs),
     /// Inspect or modify the learned outbound destination baseline.
     Baseline {
         #[command(subcommand)]
@@ -91,6 +100,17 @@ enum Command {
         #[command(subcommand)]
         action: AlertsCommand,
     },
+}
+
+#[derive(Debug, Args)]
+struct PurgeArgs {
+    /// Purge records older than this many days.
+    #[arg(long, conflicts_with = "all")]
+    older_than_days: Option<u32>,
+
+    /// Purge all historical connection events, alerts, and destinations (preserves baseline rules).
+    #[arg(long, conflicts_with = "older_than_days")]
+    all: bool,
 }
 
 #[derive(Debug, Args)]
@@ -149,6 +169,10 @@ struct ExportArgs {
     /// Maximum number of rows to export.
     #[arg(long)]
     limit: Option<usize>,
+
+    /// Redact OS usernames in paths, local IP addresses, and private/internal remote endpoints.
+    #[arg(long)]
+    redact: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -264,6 +288,10 @@ fn main() -> Result<()> {
             let store = Store::open(&config.db_path, config.learning_duration)?;
             run_export(&store, &args)?;
         }
+        Command::Purge(args) => {
+            let store = Store::open(&config.db_path, config.learning_duration)?;
+            run_purge(&store, &args)?;
+        }
         Command::Baseline { action } => {
             let mut store = Store::open(&config.db_path, config.learning_duration)?;
             run_baseline_cmd(&mut store, action)?;
@@ -292,6 +320,11 @@ fn build_config(cli: &Cli) -> Result<Config> {
     cfg.include_loopback = cli.include_loopback;
     cfg.include_private_ips = !cli.public_only;
     cfg.alert_on_unsigned = !cli.no_unsigned_alert;
+    cfg.retention_days = if cli.retention_days == 0 {
+        None
+    } else {
+        Some(cli.retention_days)
+    };
     Ok(cfg)
 }
 
@@ -405,6 +438,22 @@ fn run_watch(engine: &mut Engine, args: &WatchArgs) -> Result<()> {
     Ok(())
 }
 
+fn run_purge(store: &Store, args: &PurgeArgs) -> Result<()> {
+    let summary = if args.all {
+        store.purge_all_history()?
+    } else if let Some(days) = args.older_than_days {
+        let cutoff = Utc::now() - chrono::Duration::days(i64::from(days));
+        store.purge_older_than(cutoff)?
+    } else {
+        bail!("specify either `--older-than-days <N>` or `--all`");
+    };
+    println!(
+        "Purged {} event(s), {} alert(s), and {} destination(s) (WAL truncated & VACUUM complete).",
+        summary.events_deleted, summary.alerts_deleted, summary.destinations_deleted
+    );
+    Ok(())
+}
+
 fn run_export(store: &Store, args: &ExportArgs) -> Result<()> {
     let dataset = ExportDataset::from_str(&args.dataset).map_err(|e| anyhow::anyhow!(e))?;
     let format = ExportFormat::from_str(&args.format).map_err(|e| anyhow::anyhow!(e))?;
@@ -425,6 +474,9 @@ fn run_export(store: &Store, args: &ExportArgs) -> Result<()> {
         open_alerts_only: args.open_only,
         limit: args.limit,
     };
+    let export_options = ExportOptions {
+        redact: args.redact,
+    };
 
     let write_stdout = match args.output.as_deref() {
         None => true,
@@ -434,10 +486,18 @@ fn run_export(store: &Store, args: &ExportArgs) -> Result<()> {
     if write_stdout {
         let stdout = io::stdout();
         let mut handle = stdout.lock();
-        export_to_writer(store, dataset, format, &filter, &mut handle)?;
+        export_to_writer_with_options(
+            store,
+            dataset,
+            format,
+            &filter,
+            &mut handle,
+            export_options,
+        )?;
         handle.flush()?;
     } else if let Some(ref path) = args.output {
-        let count = export_to_path(store, dataset, format, &filter, path)?;
+        let count =
+            export_to_path_with_options(store, dataset, format, &filter, path, export_options)?;
         println!(
             "Exported {count} {dataset} record(s) as {format} to {}",
             path.display()
