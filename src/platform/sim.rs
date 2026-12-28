@@ -9,8 +9,8 @@ use crate::model::{
     ConnectionState, ProcessInfo, Protocol, RawConnection, SignatureInfo, SignatureStatus,
 };
 use crate::platform::{
-    compute_file_sha256, filter_outbound_connections, ConnectionCollector, FileCacheKey,
-    PlatformResult, ProcessInspector,
+    compute_file_sha256, filter_outbound_connections, BoundedLruMap, ConnectionCollector,
+    FileCacheKey, PlatformResult, ProcessInspector,
 };
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -54,6 +54,7 @@ impl ConnectionCollector for DemoCollector {
                 remote_ip: IpAddr::V4(Ipv4Addr::new(140, 82, 121, 4)),
                 remote_port: 443,
                 state: ConnectionState::Established,
+                socket_create_time: None,
             },
             RawConnection {
                 pid: 5832,
@@ -63,6 +64,7 @@ impl ConnectionCollector for DemoCollector {
                 remote_ip: IpAddr::V4(Ipv4Addr::new(142, 250, 185, 206)),
                 remote_port: 443,
                 state: ConnectionState::Established,
+                socket_create_time: None,
             },
             RawConnection {
                 pid: 1140,
@@ -72,6 +74,7 @@ impl ConnectionCollector for DemoCollector {
                 remote_ip: IpAddr::V6("2620:1ec:c11::200".parse::<Ipv6Addr>().expect("valid ipv6")),
                 remote_port: 443,
                 state: ConnectionState::Established,
+                socket_create_time: None,
             },
             RawConnection {
                 pid: 6204,
@@ -81,6 +84,7 @@ impl ConnectionCollector for DemoCollector {
                 remote_ip: IpAddr::V4(Ipv4Addr::new(13, 107, 42, 16)),
                 remote_port: 443,
                 state: ConnectionState::Established,
+                socket_create_time: None,
             },
         ];
 
@@ -95,6 +99,7 @@ impl ConnectionCollector for DemoCollector {
                 remote_ip: IpAddr::V4(Ipv4Addr::new(140, 82, 121, 4)),
                 remote_port: 22,
                 state: ConnectionState::Established,
+                socket_create_time: None,
             });
         }
 
@@ -108,6 +113,7 @@ impl ConnectionCollector for DemoCollector {
                 remote_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77)),
                 remote_port: 8443,
                 state: ConnectionState::SynSent,
+                socket_create_time: None,
             });
         }
 
@@ -121,6 +127,7 @@ impl ConnectionCollector for DemoCollector {
                 remote_ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 45)),
                 remote_port: 4444,
                 state: ConnectionState::Established,
+                socket_create_time: None,
             });
         }
 
@@ -158,6 +165,7 @@ impl ProcessInspector for DemoProcessInspector {
                     is_catalog_signed: true,
                     detail: Some("Verified via Windows Catalog (SHA256)".to_string()),
                 },
+                create_time: None,
             },
             4120 => ProcessInfo {
                 pid,
@@ -175,6 +183,7 @@ impl ProcessInspector for DemoProcessInspector {
                     is_catalog_signed: false,
                     detail: None,
                 },
+                create_time: None,
             },
             5832 => ProcessInfo {
                 pid,
@@ -191,6 +200,7 @@ impl ProcessInspector for DemoProcessInspector {
                     is_catalog_signed: false,
                     detail: None,
                 },
+                create_time: None,
             },
             6204 => ProcessInfo {
                 pid,
@@ -207,6 +217,7 @@ impl ProcessInspector for DemoProcessInspector {
                     is_catalog_signed: false,
                     detail: None,
                 },
+                create_time: None,
             },
             7744 => ProcessInfo {
                 pid,
@@ -223,6 +234,7 @@ impl ProcessInspector for DemoProcessInspector {
                     is_catalog_signed: true,
                     detail: Some("Verified via Windows Catalog (SHA256)".to_string()),
                 },
+                create_time: None,
             },
             9012 => ProcessInfo {
                 pid,
@@ -239,6 +251,7 @@ impl ProcessInspector for DemoProcessInspector {
                         "WinVerifyTrust status 0x800b0100 (TRUST_E_NOSIGNATURE)".to_string(),
                     ),
                 },
+                create_time: None,
             },
             _ => ProcessInfo {
                 pid,
@@ -246,6 +259,7 @@ impl ProcessInspector for DemoProcessInspector {
                 exe_path: None,
                 sha256: None,
                 signature: SignatureInfo::default(),
+                create_time: None,
             },
         }
     }
@@ -282,13 +296,13 @@ impl ConnectionCollector for LinuxProcCollector {
 /// Read-only Linux `/proc/<pid>` inspector used alongside `LinuxProcCollector`.
 #[derive(Debug, Default)]
 pub struct LinuxProcInspector {
-    hash_cache: HashMap<FileCacheKey, String>,
+    hash_cache: BoundedLruMap<FileCacheKey, String>,
 }
 
 impl LinuxProcInspector {
     pub fn new() -> Self {
         Self {
-            hash_cache: HashMap::new(),
+            hash_cache: BoundedLruMap::new(1024),
         }
     }
 
@@ -298,9 +312,6 @@ impl LinuxProcInspector {
             return Some(h.clone());
         }
         let h = compute_file_sha256(path).ok()?;
-        if self.hash_cache.len() > 1024 {
-            self.hash_cache.clear();
-        }
         self.hash_cache.insert(key, h.clone());
         Some(h)
     }
@@ -320,6 +331,7 @@ impl ProcessInspector for LinuxProcInspector {
                     is_catalog_signed: false,
                     detail: Some("Owning PID unavailable without root on Linux".to_string()),
                 },
+                create_time: None,
             };
         }
 
@@ -355,6 +367,7 @@ impl ProcessInspector for LinuxProcInspector {
                 is_catalog_signed: false,
                 detail: Some("Authenticode verification is Windows-only".to_string()),
             },
+            create_time: None,
         }
     }
 }
@@ -422,6 +435,7 @@ pub fn parse_proc_net_tcp<S: std::hash::BuildHasher>(
             remote_ip,
             remote_port,
             state: ConnectionState::from_linux_tcp_state(state_byte),
+            socket_create_time: None,
         });
     }
     out
@@ -432,13 +446,16 @@ fn parse_proc_endpoint(token: &str, is_v6: bool) -> Option<(IpAddr, u16)> {
     let port = u16::from_str_radix(port_hex, 16).ok()?;
     if !is_v6 {
         let raw = u32::from_str_radix(ip_hex, 16).ok()?;
-        let bytes = raw.to_le_bytes();
+        // `/proc/net/tcp` prints `in_addr.s_addr` (`__be32`) as a host-endian hex integer (%08X).
+        let bytes = raw.to_ne_bytes();
         Some((IpAddr::V4(Ipv4Addr::from(bytes)), port))
-    } else if ip_hex.len() == 32 {
+    } else if ip_hex.len() == 32 && ip_hex.is_ascii() {
         let mut bytes = [0u8; 16];
         for i in 0..4 {
-            let word = u32::from_str_radix(&ip_hex[i * 8..(i + 1) * 8], 16).ok()?;
-            bytes[i * 4..(i + 1) * 4].copy_from_slice(&word.to_le_bytes());
+            let chunk = ip_hex.get(i * 8..(i + 1) * 8)?;
+            let word = u32::from_str_radix(chunk, 16).ok()?;
+            // `/proc/net/tcp6` prints each `s6_addr32[i]` (`__be32`) as a host-endian hex word (%08X).
+            bytes[i * 4..(i + 1) * 4].copy_from_slice(&word.to_ne_bytes());
         }
         Some((IpAddr::V6(Ipv6Addr::from(bytes)), port))
     } else {
@@ -449,16 +466,18 @@ fn parse_proc_endpoint(token: &str, is_v6: bool) -> Option<(IpAddr, u16)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fmt::Write;
 
     #[test]
-    fn parses_proc_net_tcp_ipv4_line() {
-        let sample = "\
-  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
-   0: 0A01A8C0:D431 0479528C:01BB 01 00000000:00000000 00:00000000 00000000  1000        0 424242 1 0 0
-";
+    fn parses_proc_net_tcp_ipv4_and_ipv6_lines_with_host_native_endianness() {
+        let local_word = u32::from_ne_bytes([192, 168, 1, 10]);
+        let remote_word = u32::from_ne_bytes([140, 82, 121, 4]);
+        let sample = format!(
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: {local_word:08X}:D431 {remote_word:08X}:01BB 01 00000000:00000000 00:00000000 00000000  1000        0 424242 1 0 0\n"
+        );
         let mut inodes = HashMap::new();
         inodes.insert(424_242, 1337);
-        let parsed = parse_proc_net_tcp(sample, false, &inodes);
+        let parsed = parse_proc_net_tcp(&sample, false, &inodes);
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].pid, 1337);
         assert_eq!(
@@ -472,6 +491,30 @@ mod tests {
         );
         assert_eq!(parsed[0].remote_port, 443);
         assert_eq!(parsed[0].state, ConnectionState::Established);
+
+        let v6_target: Ipv6Addr = "2606:4700:4700::1111".parse().unwrap();
+        let oct = v6_target.octets();
+        let mut hex6 = String::new();
+        for chunk in oct.as_chunks::<4>().0 {
+            let w = u32::from_ne_bytes(*chunk);
+            let _ = write!(&mut hex6, "{w:08X}");
+        }
+        let sample6 = format!(
+            "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: {hex6}:D431 {hex6}:01BB 01 00000000:00000000 00:00000000 00000000  1000        0 424242 1 0 0\n"
+        );
+        let parsed6 = parse_proc_net_tcp(&sample6, true, &inodes);
+        assert_eq!(parsed6.len(), 1);
+        assert_eq!(parsed6[0].remote_ip, IpAddr::V6(v6_target));
+        assert_eq!(parsed6[0].remote_port, 443);
+
+        // Malformed 32-byte non-ASCII UTF-8 token (e.g. 16 x 2-byte 'é' = 32 bytes, or mixed offset)
+        // must be cleanly skipped without panicking on UTF-8 char boundaries.
+        let malformed_utf8_32 = "a".repeat(7) + &"é".repeat(12) + "b";
+        assert_eq!(malformed_utf8_32.len(), 32);
+        let bad_sample6 = format!(
+            "  sl local remote st tx rx tr tm retrnsmt uid timeout inode\n   0: {malformed_utf8_32}:D431 {malformed_utf8_32}:01BB 01 00:00 00:00 00 1000 0 424242\n"
+        );
+        assert_eq!(parse_proc_net_tcp(&bad_sample6, true, &inodes), Vec::new());
     }
 
     #[test]

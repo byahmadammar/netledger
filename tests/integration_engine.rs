@@ -4,8 +4,8 @@ use netledger::dns::{CachedDnsResolver, StaticDnsBackend};
 use netledger::engine::Engine;
 use netledger::export::{export_to_writer, ExportDataset, ExportFormat};
 use netledger::model::{
-    AlertKind, AlertSeverity, ConnectionState, OperatingMode, ProcessInfo, Protocol, QueryFilter,
-    RawConnection, SignatureInfo, SignatureStatus,
+    AlertKind, AlertSeverity, BaselineScope, ConnectionState, OperatingMode, ProcessInfo, Protocol,
+    QueryFilter, RawConnection, SignatureInfo, SignatureStatus,
 };
 use netledger::platform::{ConnectionCollector, PlatformResult, ProcessInspector};
 use netledger::store::Store;
@@ -49,6 +49,7 @@ impl ProcessInspector for ScriptedInspector {
             exe_path: None,
             sha256: None,
             signature: SignatureInfo::default(),
+            create_time: None,
         }
     }
 }
@@ -62,6 +63,7 @@ fn conn(pid: u32, local_port: u16, remote_ip: [u8; 4], remote_port: u16) -> RawC
         remote_ip: IpAddr::V4(Ipv4Addr::from(remote_ip)),
         remote_port,
         state: ConnectionState::Established,
+        socket_create_time: None,
     }
 }
 
@@ -109,6 +111,7 @@ fn full_lifecycle_learn_lock_detect_trust_and_export() {
             is_catalog_signed: false,
             detail: None,
         },
+        create_time: None,
     };
     let code_tampered = ProcessInfo {
         pid: 100,
@@ -121,6 +124,7 @@ fn full_lifecycle_learn_lock_detect_trust_and_export() {
             is_catalog_signed: false,
             detail: Some("Tampered binary".to_string()),
         },
+        create_time: None,
     };
     by_pid.insert(
         100,
@@ -145,6 +149,7 @@ fn full_lifecycle_learn_lock_detect_trust_and_export() {
                 is_catalog_signed: false,
                 detail: Some("TRUST_E_NOSIGNATURE".to_string()),
             },
+            create_time: None,
         }]),
     );
     by_pid.insert(
@@ -160,6 +165,7 @@ fn full_lifecycle_learn_lock_detect_trust_and_export() {
                 is_catalog_signed: false,
                 detail: Some("TRUST_E_BAD_DIGEST".to_string()),
             },
+            create_time: None,
         }]),
     );
 
@@ -241,7 +247,11 @@ fn full_lifecycle_learn_lock_detect_trust_and_export() {
         .unwrap();
     engine
         .store()
-        .promote_alert_to_baseline(port_alert.id, t0 + ChronoDuration::seconds(135))
+        .promote_alert_to_baseline(
+            port_alert.id,
+            engine.config().baseline_scope,
+            t0 + ChronoDuration::seconds(135),
+        )
         .unwrap();
 
     // Poll 4: Code.exe connecting to 140.82.121.4:22 again is now baselined -> 0 new alerts!
@@ -340,6 +350,178 @@ fn full_lifecycle_learn_lock_detect_trust_and_export() {
 }
 
 #[test]
+fn fcrdns_spoofed_ptr_and_cloud_deny_collapse_do_not_suppress_alerts() {
+    let cfg = Config {
+        learning_duration: Duration::from_secs(60),
+        baseline_scope: BaselineScope::DomainOrIpPort,
+        ..Config::default()
+    };
+    let store = Store::open_in_memory(cfg.learning_duration).unwrap();
+
+    let legit_gh = IpAddr::V4(Ipv4Addr::new(140, 82, 121, 4));
+    let spoof_c2 = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 66));
+    let legit_ec2 = IpAddr::V4(Ipv4Addr::new(54, 12, 34, 56));
+    let other_ec2 = IpAddr::V4(Ipv4Addr::new(54, 99, 88, 77));
+
+    let mut ptr_map = HashMap::new();
+    ptr_map.insert(legit_gh, "api.github.com".to_string());
+    // Attacker C2 spoofs PTR as api.github.com
+    ptr_map.insert(spoof_c2, "api.github.com".to_string());
+    ptr_map.insert(
+        legit_ec2,
+        "ec2-54-12-34-56.compute-1.amazonaws.com".to_string(),
+    );
+    ptr_map.insert(
+        other_ec2,
+        "ec2-54-99-88-77.compute-1.amazonaws.com".to_string(),
+    );
+
+    let mut fwd_map = HashMap::new();
+    fwd_map.insert("api.github.com".to_string(), vec![legit_gh]);
+    fwd_map.insert(
+        "ec2-54-12-34-56.compute-1.amazonaws.com".to_string(),
+        vec![legit_ec2],
+    );
+    fwd_map.insert(
+        "ec2-54-99-88-77.compute-1.amazonaws.com".to_string(),
+        vec![other_ec2],
+    );
+
+    let dns = CachedDnsResolver::new(
+        Box::new(StaticDnsBackend::with_forward_records(ptr_map, fwd_map)),
+        true,
+        Duration::from_secs(300),
+        Duration::from_secs(60),
+        128,
+    );
+
+    let mut by_pid = HashMap::new();
+    by_pid.insert(
+        100,
+        VecDeque::from([ProcessInfo {
+            pid: 100,
+            name: "Code.exe".to_string(),
+            exe_path: Some(r"C:\Apps\Code.exe".to_string()),
+            sha256: Some("aa".repeat(32)),
+            signature: SignatureInfo {
+                status: SignatureStatus::SignedTrusted,
+                signer: Some("Microsoft Corporation".to_string()),
+                is_catalog_signed: false,
+                detail: None,
+            },
+            create_time: None,
+        }]),
+    );
+
+    let collector = ScriptedCollector {
+        frames: VecDeque::from([
+            // Poll 1 (Learning): learn GitHub + one legitimate AWS EC2 backend
+            vec![
+                conn(100, 50001, [140, 82, 121, 4], 443),
+                conn(100, 50002, [54, 12, 34, 56], 443),
+            ],
+            // Poll 2 (Monitoring): spoofed PTR to api.github.com AND a different AWS EC2 tenant IP
+            vec![
+                conn(100, 50003, [203, 0, 113, 66], 443),
+                conn(100, 50004, [54, 99, 88, 77], 443),
+            ],
+        ]),
+    };
+
+    let mut engine = Engine::new(
+        cfg,
+        store,
+        Box::new(collector),
+        Box::new(ScriptedInspector { by_pid }),
+        dns,
+    );
+
+    let t0 = Utc::now();
+    let r1 = engine.poll_at(t0).unwrap();
+    assert_eq!(r1.mode, OperatingMode::Learning);
+    engine.lock_baseline_now().unwrap();
+
+    let r2 = engine.poll_at(t0 + ChronoDuration::seconds(10)).unwrap();
+    assert_eq!(
+        r2.new_alert_ids.len(),
+        2,
+        "both spoofed PTR and neighbor AWS EC2 IP must raise NewDestination alerts"
+    );
+    assert!(r2.active_connections.iter().all(|c| !c.is_baselined));
+}
+
+#[test]
+fn pid_reuse_detection_prevents_false_attribution_to_recycled_baselined_process() {
+    let cfg = Config {
+        learning_duration: Duration::from_secs(60),
+        ..Config::default()
+    };
+    let store = Store::open_in_memory(cfg.learning_duration).unwrap();
+    let dns = CachedDnsResolver::new(
+        Box::new(StaticDnsBackend::default()),
+        false,
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+        32,
+    );
+
+    let code_initial = ProcessInfo {
+        pid: 4242,
+        name: "Code.exe".to_string(),
+        exe_path: Some(r"C:\Apps\Code.exe".to_string()),
+        sha256: Some("11".repeat(32)),
+        signature: SignatureInfo {
+            status: SignatureStatus::SignedTrusted,
+            signer: Some("Microsoft Corporation".to_string()),
+            is_catalog_signed: false,
+            detail: None,
+        },
+        create_time: Some(1_000_000),
+    };
+    let code_recycled = ProcessInfo {
+        create_time: Some(3_000_000), // Spawned AFTER socket_create_time = 2_000_000!
+        ..code_initial.clone()
+    };
+
+    let mut by_pid = HashMap::new();
+    by_pid.insert(4242, VecDeque::from([code_initial, code_recycled]));
+
+    let mut normal_sock = conn(4242, 51000, [140, 82, 121, 4], 443);
+    normal_sock.socket_create_time = Some(1_500_000);
+
+    // Socket created at t=2_000_000 by short-lived malware before PID 4242 was recycled at t=3_000_000!
+    let mut orphan_sock = conn(4242, 51001, [140, 82, 121, 4], 443);
+    orphan_sock.socket_create_time = Some(2_000_000);
+
+    let collector = ScriptedCollector {
+        frames: VecDeque::from([vec![normal_sock], vec![orphan_sock]]),
+    };
+
+    let mut engine = Engine::new(
+        cfg,
+        store,
+        Box::new(collector),
+        Box::new(ScriptedInspector { by_pid }),
+        dns,
+    );
+
+    let t0 = Utc::now();
+    let r1 = engine.poll_at(t0).unwrap();
+    assert!(r1.active_connections[0].is_baselined);
+    engine.lock_baseline_now().unwrap();
+
+    // Even though destination 140.82.121.4:443 is baselined for Code.exe, PID 4242 was recycled
+    // after `orphan_sock` was created (`3_000_000 > 2_000_000`), so it MUST NOT match Code.exe!
+    let r2 = engine.poll_at(t0 + ChronoDuration::seconds(5)).unwrap();
+    assert!(!r2.active_connections[0].is_baselined);
+    assert_eq!(
+        r2.active_connections[0].observation.process_name,
+        "exited-pid:4242"
+    );
+    assert_ne!(r2.new_alert_ids, Vec::<i64>::new());
+}
+
+#[test]
 fn savepoint_rollback_lru_dns_and_atomic_export_regression() {
     use netledger::dns::ReverseDnsBackend;
     use netledger::export::export_to_path;
@@ -378,7 +560,6 @@ fn savepoint_rollback_lru_dns_and_atomic_export_regression() {
         Duration::from_secs(60),
         16,
     );
-    // Insert 8 hot IPs, then 8 cold IPs, then refresh the 8 hot IPs so they are most-recently-used.
     for h in 1..=8u8 {
         let _ = resolver.resolve(IpAddr::V4(Ipv4Addr::new(10, 0, 0, h)));
     }
@@ -389,7 +570,6 @@ fn savepoint_rollback_lru_dns_and_atomic_export_regression() {
         let _ = resolver.resolve(IpAddr::V4(Ipv4Addr::new(10, 0, 0, h)));
     }
     assert_eq!(lookups.load(Ordering::Relaxed), 16);
-    // Insert 4 new cold IPs to trigger partial eviction (must evict cold IPs, keeping hot IPs warm).
     for c in 9..=12u8 {
         let _ = resolver.resolve(IpAddr::V4(Ipv4Addr::new(10, 1, 0, c)));
     }
@@ -445,7 +625,6 @@ fn perf_benchmark_poll_and_dns_cache() {
         }
     }
 
-    // 1. Disk-backed SQLite poll tick with 100 new outbound connections (3 ticks = 300 inserts).
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("bench.db");
     let cfg = Config {
@@ -483,6 +662,7 @@ fn perf_benchmark_poll_and_dns_cache() {
                     is_catalog_signed: false,
                     detail: None,
                 },
+                create_time: None,
             }]),
         );
     }
@@ -512,7 +692,6 @@ fn perf_benchmark_poll_and_dns_cache() {
     }
     let poll_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-    // 2. DNS cache churn workload: capacity 32, 20 hot IPs + 40 one-shot IPs over 5 rounds.
     let lookups = Arc::new(AtomicUsize::new(0));
     let mut resolver = CachedDnsResolver::new(
         Box::new(CountingDnsBackend {
@@ -524,11 +703,9 @@ fn perf_benchmark_poll_and_dns_cache() {
         32,
     );
     for round in 0..5u8 {
-        // Touch 20 hot IPs repeatedly
         for hot in 1..=20u8 {
             let _ = resolver.resolve(IpAddr::V4(Ipv4Addr::new(10, 0, 0, hot)));
         }
-        // Introduce 8 transient IPs that overflow capacity=32
         for cold in 0..8u8 {
             let _ = resolver.resolve(IpAddr::V4(Ipv4Addr::new(10, 1, round, cold)));
         }

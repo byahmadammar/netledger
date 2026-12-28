@@ -225,20 +225,16 @@ fn create_private_temp_file(path: &Path) -> std::io::Result<File> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    opts.open(path)
+    let file = opts.open(path)?;
+    #[cfg(windows)]
+    {
+        let _ = crate::platform::restrict_path_owner_only(path, false);
+    }
+    Ok(file)
 }
 
 fn restrict_export_permissions(path: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-    }
-    Ok(())
+    crate::platform::restrict_path_owner_only(path, false)
 }
 
 fn replace_file_atomically(tmp_path: &Path, dest: &Path) -> std::io::Result<()> {
@@ -251,6 +247,32 @@ fn replace_file_atomically(tmp_path: &Path, dest: &Path) -> std::io::Result<()> 
             fs::rename(tmp_path, dest).map_err(|_| err)
         }
         Err(err) => Err(err),
+    }
+}
+
+/// Neutralizes spreadsheet formula injection (`=`, `+`, `-`, `@`, `\t`, `\r`, `\n`, or any
+/// leading whitespace followed by a formula trigger) in a CSV cell by prepending a single quote `'`
+/// per OWASP CSV Injection guidelines.
+pub fn sanitize_csv_cell(value: &str) -> String {
+    if value.starts_with(['=', '+', '-', '@', '\t', '\r', '\n'])
+        || value.trim_start().starts_with(['=', '+', '-', '@'])
+    {
+        format!("'{value}")
+    } else {
+        value.to_string()
+    }
+}
+
+fn sanitize_csv_str(s: &mut String) {
+    let sanitized = sanitize_csv_cell(s);
+    if sanitized.len() != s.len() {
+        *s = sanitized;
+    }
+}
+
+fn sanitize_csv_opt(opt: &mut Option<String>) {
+    if let Some(ref mut s) = opt {
+        sanitize_csv_str(s);
     }
 }
 
@@ -282,11 +304,12 @@ pub fn export_to_writer_with_options<W: Write>(
     writer: W,
     options: ExportOptions,
 ) -> ExportResult<usize> {
+    let is_csv = format == ExportFormat::Csv;
     match dataset {
         ExportDataset::Connections => {
             let mut rows = store.query_connection_events(filter)?;
-            if options.redact {
-                for row in &mut rows {
+            for row in &mut rows {
+                if options.redact {
                     row.process_key = redact_user_paths(&row.process_key);
                     if let Some(ref mut exe) = row.exe_path {
                         *exe = redact_user_paths(exe);
@@ -298,14 +321,25 @@ pub fn export_to_writer_with_options<W: Write>(
                         &mut row.remote_domain,
                     );
                 }
+                if is_csv {
+                    sanitize_csv_str(&mut row.process_key);
+                    sanitize_csv_str(&mut row.process_name);
+                    sanitize_csv_opt(&mut row.exe_path);
+                    sanitize_csv_opt(&mut row.sha256);
+                    sanitize_csv_opt(&mut row.signer);
+                    sanitize_csv_str(&mut row.local_ip);
+                    sanitize_csv_str(&mut row.remote_ip);
+                    sanitize_csv_opt(&mut row.remote_hostname);
+                    sanitize_csv_opt(&mut row.remote_domain);
+                }
             }
             write_records(dataset, format, &rows, writer)?;
             Ok(rows.len())
         }
         ExportDataset::Destinations => {
             let mut rows = store.query_destinations(filter)?;
-            if options.redact {
-                for row in &mut rows {
+            for row in &mut rows {
+                if options.redact {
                     row.process_key = redact_user_paths(&row.process_key);
                     if let Some(ref mut exe) = row.exe_path {
                         *exe = redact_user_paths(exe);
@@ -316,14 +350,23 @@ pub fn export_to_writer_with_options<W: Write>(
                         &mut row.remote_domain,
                     );
                 }
+                if is_csv {
+                    sanitize_csv_str(&mut row.process_key);
+                    sanitize_csv_str(&mut row.process_name);
+                    sanitize_csv_opt(&mut row.exe_path);
+                    sanitize_csv_opt(&mut row.signer);
+                    sanitize_csv_str(&mut row.remote_ip);
+                    sanitize_csv_opt(&mut row.remote_hostname);
+                    sanitize_csv_opt(&mut row.remote_domain);
+                }
             }
             write_records(dataset, format, &rows, writer)?;
             Ok(rows.len())
         }
         ExportDataset::Alerts => {
             let mut rows = store.query_alerts(filter)?;
-            if options.redact {
-                for row in &mut rows {
+            for row in &mut rows {
+                if options.redact {
                     row.process_key = redact_user_paths(&row.process_key);
                     if let Some(ref mut exe) = row.exe_path {
                         *exe = redact_user_paths(exe);
@@ -335,14 +378,24 @@ pub fn export_to_writer_with_options<W: Write>(
                         &mut row.remote_domain,
                     );
                 }
+                if is_csv {
+                    sanitize_csv_str(&mut row.process_key);
+                    sanitize_csv_str(&mut row.process_name);
+                    sanitize_csv_opt(&mut row.exe_path);
+                    sanitize_csv_opt(&mut row.signer);
+                    sanitize_csv_str(&mut row.remote_ip);
+                    sanitize_csv_opt(&mut row.remote_hostname);
+                    sanitize_csv_opt(&mut row.remote_domain);
+                    sanitize_csv_str(&mut row.reason);
+                }
             }
             write_records(dataset, format, &rows, writer)?;
             Ok(rows.len())
         }
         ExportDataset::Baseline => {
             let mut rows = store.query_baseline_rules(filter)?;
-            if options.redact {
-                for row in &mut rows {
+            for row in &mut rows {
+                if options.redact {
                     row.process_key = redact_user_paths(&row.process_key);
                     if let Some(ref mut notes) = row.notes {
                         *notes = redact_user_paths(notes);
@@ -353,8 +406,18 @@ pub fn export_to_writer_with_options<W: Write>(
                             .is_ok_and(crate::config::is_private_or_local_ip)
                         {
                             *ip_str = "<REDACTED-PRIVATE-IP>".to_string();
+                            if row.remote_domain.is_some() {
+                                row.remote_domain = Some("<REDACTED-INTERNAL-DOMAIN>".to_string());
+                            }
                         }
                     }
+                }
+                if is_csv {
+                    sanitize_csv_str(&mut row.process_key);
+                    sanitize_csv_str(&mut row.process_name);
+                    sanitize_csv_opt(&mut row.remote_ip);
+                    sanitize_csv_opt(&mut row.remote_domain);
+                    sanitize_csv_opt(&mut row.notes);
                 }
             }
             write_records(dataset, format, &rows, writer)?;
@@ -362,12 +425,20 @@ pub fn export_to_writer_with_options<W: Write>(
         }
         ExportDataset::Processes => {
             let mut rows = store.query_processes(filter)?;
-            if options.redact {
-                for row in &mut rows {
+            for row in &mut rows {
+                if options.redact {
                     row.process_key = redact_user_paths(&row.process_key);
                     if let Some(ref mut exe) = row.exe_path {
                         *exe = redact_user_paths(exe);
                     }
+                }
+                if is_csv {
+                    sanitize_csv_str(&mut row.process_key);
+                    sanitize_csv_str(&mut row.process_name);
+                    sanitize_csv_opt(&mut row.exe_path);
+                    sanitize_csv_opt(&mut row.sha256);
+                    sanitize_csv_opt(&mut row.signer);
+                    sanitize_csv_opt(&mut row.signature_detail);
                 }
             }
             write_records(dataset, format, &rows, writer)?;
@@ -407,13 +478,16 @@ pub fn redact_user_paths(input: &str) -> String {
             && bytes[i].is_ascii_alphabetic()
             && bytes[i + 1] == b':'
             && (bytes[i + 2] == b'\\' || bytes[i + 2] == b'/')
-            && input[i + 3..i + 8].eq_ignore_ascii_case("users")
+            && bytes[i + 3..i + 8].eq_ignore_ascii_case(b"users")
             && (bytes[i + 8] == b'\\' || bytes[i + 8] == b'/')
         {
             let prefix_end = i + 9;
             let mut seg_end = prefix_end;
             while seg_end < bytes.len()
-                && !matches!(bytes[seg_end], b'\\' | b'/' | b'"' | b'\'' | b' ' | b'\t')
+                && !matches!(
+                    bytes[seg_end],
+                    b'\\' | b'/' | b'"' | b'\'' | b' ' | b'\t' | b'\r' | b'\n'
+                )
             {
                 seg_end += 1;
             }
@@ -440,7 +514,10 @@ pub fn redact_user_paths(input: &str) -> String {
                     let prefix_end = i + marker.len();
                     let mut seg_end = prefix_end;
                     while seg_end < bytes.len()
-                        && !matches!(bytes[seg_end], b'\\' | b'/' | b'"' | b'\'' | b' ' | b'\t')
+                        && !matches!(
+                            bytes[seg_end],
+                            b'\\' | b'/' | b'"' | b'\'' | b' ' | b'\t' | b'\r' | b'\n'
+                        )
                     {
                         seg_end += 1;
                     }
@@ -598,5 +675,140 @@ const fn empty_csv_headers(dataset: ExportDataset) -> &'static [&'static str] {
             "unique_destinations",
             "open_alerts",
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{BaselineSource, Protocol};
+    use crate::store::NewBaselineRule;
+    use std::time::Duration;
+
+    #[test]
+    fn csv_export_neutralizes_formula_injection_while_json_preserves_raw_strings() {
+        assert_eq!(
+            sanitize_csv_cell("=CMD|' /C calc'!A0"),
+            "'=CMD|' /C calc'!A0"
+        );
+        assert_eq!(sanitize_csv_cell("+SUM(1,2)"), "'+SUM(1,2)");
+        assert_eq!(sanitize_csv_cell("-2+3+cmd"), "'-2+3+cmd");
+        assert_eq!(sanitize_csv_cell("@ malicious"), "'@ malicious");
+        assert_eq!(
+            sanitize_csv_cell("  =HYPERLINK(\"http://evil\")"),
+            "'  =HYPERLINK(\"http://evil\")"
+        );
+        assert_eq!(sanitize_csv_cell("\t=1+1"), "'\t=1+1");
+        assert_eq!(
+            sanitize_csv_cell("\n=CMD|' /C calc'!A0"),
+            "'\n=CMD|' /C calc'!A0"
+        );
+        assert_eq!(sanitize_csv_cell(" \t=1+1"), "' \t=1+1");
+        assert_eq!(sanitize_csv_cell(" \r=1+1"), "' \r=1+1");
+        assert_eq!(sanitize_csv_cell("normal_app.exe"), "normal_app.exe");
+
+        let store = Store::open_in_memory(Duration::from_secs(60)).unwrap();
+        store
+            .add_baseline_rule(&NewBaselineRule {
+                process_key: "name:=calc.exe".to_string(),
+                process_name: "=calc.exe".to_string(),
+                protocol: Protocol::Tcp4,
+                remote_ip: Some("198.51.100.10".to_string()),
+                remote_domain: None,
+                remote_port: Some(443),
+                source: BaselineSource::Manual,
+                notes: Some("@SUM(A1:A2)".to_string()),
+                created_at: Utc::now(),
+            })
+            .unwrap();
+
+        let mut csv_buf = Vec::new();
+        export_to_writer(
+            &store,
+            ExportDataset::Baseline,
+            ExportFormat::Csv,
+            &QueryFilter::default(),
+            &mut csv_buf,
+        )
+        .unwrap();
+        let csv_out = String::from_utf8(csv_buf).unwrap();
+        assert!(
+            csv_out.contains("'=calc.exe"),
+            "CSV must neutralize `=` prefix: {csv_out}"
+        );
+        assert!(
+            csv_out.contains("'@SUM(A1:A2)"),
+            "CSV must neutralize `@` prefix: {csv_out}"
+        );
+
+        let mut json_buf = Vec::new();
+        export_to_writer(
+            &store,
+            ExportDataset::Baseline,
+            ExportFormat::Json,
+            &QueryFilter::default(),
+            &mut json_buf,
+        )
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&json_buf).unwrap();
+        assert_eq!(parsed["records"][0]["process_name"], "=calc.exe");
+        assert_eq!(parsed["records"][0]["notes"], "@SUM(A1:A2)");
+    }
+
+    #[test]
+    fn redact_user_paths_handles_multibyte_utf8_multiline_and_baseline_private_domains() {
+        // Multi-byte UTF-8 paths where byte offset `i + 8` falls mid-codepoint MUST NOT panic.
+        assert_eq!(redact_user_paths(r"C:\مجلد\app.exe"), r"C:\مجلد\app.exe");
+        assert_eq!(
+            redact_user_paths(r"C:\日本語\app.exe"),
+            r"C:\日本語\app.exe"
+        );
+        assert_eq!(
+            redact_user_paths(r"C:\Users\أحمد\app.exe"),
+            r"C:\Users\<REDACTED>\app.exe"
+        );
+        // Multiline notes must stop redaction at `\r` / `\n` instead of eating the next line.
+        assert_eq!(
+            redact_user_paths("path C:\\Users\\alice\nsecond line\r\n/home/bob\nthird"),
+            "path C:\\Users\\<REDACTED>\nsecond line\r\n/home/<REDACTED>\nthird"
+        );
+
+        // Baseline `--redact` must also scrub `remote_domain` when `remote_ip` is private.
+        let store = Store::open_in_memory(Duration::from_secs(60)).unwrap();
+        store
+            .add_baseline_rule(&NewBaselineRule {
+                process_key: r"c:\users\أحمد\tool.exe".to_string(),
+                process_name: "tool.exe".to_string(),
+                protocol: Protocol::Tcp4,
+                remote_ip: Some("10.0.0.5".to_string()),
+                remote_domain: Some("git.corp.local".to_string()),
+                remote_port: Some(443),
+                source: BaselineSource::Manual,
+                notes: Some(r"C:\مجلد\tool.exe".to_string()),
+                created_at: Utc::now(),
+            })
+            .unwrap();
+
+        let mut buf = Vec::new();
+        export_to_writer_with_options(
+            &store,
+            ExportDataset::Baseline,
+            ExportFormat::Json,
+            &QueryFilter::default(),
+            &mut buf,
+            ExportOptions { redact: true },
+        )
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+        assert_eq!(
+            parsed["records"][0]["process_key"],
+            r"c:\users\<REDACTED>\tool.exe"
+        );
+        assert_eq!(parsed["records"][0]["remote_ip"], "<REDACTED-PRIVATE-IP>");
+        assert_eq!(
+            parsed["records"][0]["remote_domain"],
+            "<REDACTED-INTERNAL-DOMAIN>"
+        );
+        assert_eq!(parsed["records"][0]["notes"], r"C:\مجلد\tool.exe");
     }
 }

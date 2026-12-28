@@ -185,3 +185,63 @@ fn tui_renders_all_tabs_popups_filters_and_executes_actions() {
     assert_eq!(quit_act, AppAction::Quit);
     assert!(app.should_quit);
 }
+
+#[test]
+fn tui_trust_live_selected_respects_exact_ip_scope_and_immediately_updates_live_row() {
+    use netledger::model::{BaselineScope, QueryFilter};
+
+    let cfg = Config {
+        learning_duration: Duration::ZERO, // Start directly in Monitoring mode
+        baseline_scope: BaselineScope::ExactIpPort,
+        ..Config::default()
+    };
+    let store = Store::open_in_memory(cfg.learning_duration).unwrap();
+    let dns = CachedDnsResolver::new(
+        Box::new(StaticDnsBackend::demo()),
+        true,
+        Duration::from_secs(300),
+        Duration::from_secs(60),
+        64,
+    );
+    let mut engine = Engine::new(
+        cfg,
+        store,
+        Box::new(DemoCollector::new()),
+        Box::new(DemoProcessInspector::new()),
+        dns,
+    );
+    let mut app = TuiApp::new(engine.backend_name(), engine.store().stats().unwrap());
+
+    let r1 = engine.poll_once().unwrap();
+    app.apply_poll(r1, engine.store()).unwrap();
+    assert!(!app.live_connections.is_empty());
+    assert!(
+        !app.live_connections[0].is_baselined,
+        "first connection in monitoring mode should start unbaselined"
+    );
+    let trusted_ip = app.live_connections[0].observation.remote_ip;
+    let trusted_port = app.live_connections[0].observation.remote_port;
+
+    let act = app.handle_key(key(KeyCode::Char('t')));
+    assert_eq!(act, AppAction::TrustLiveSelected);
+    execute_action(&mut engine, &mut app, act).unwrap();
+
+    // Active live row must immediately reflect KNOWN / baselined without waiting for 30s stale refresh!
+    let matching_live = app
+        .live_connections
+        .iter()
+        .find(|c| {
+            c.observation.remote_ip == trusted_ip && c.observation.remote_port == trusted_port
+        })
+        .expect("trusted live connection must remain in view");
+    assert!(matching_live.is_baselined);
+    assert!(!matching_live.has_alert);
+
+    // And under ExactIpPort scope, remote_domain MUST be None!
+    let rules = engine
+        .store()
+        .query_baseline_rules(&QueryFilter::default())
+        .unwrap();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].remote_domain, None);
+}

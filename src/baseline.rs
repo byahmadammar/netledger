@@ -41,6 +41,9 @@ pub fn evaluate_and_record(
     store.with_savepoint(|store| evaluate_and_record_inner(store, config, obs, record_event))
 }
 
+/// Prefix used for synthetic process keys when OS socket/process timestamps indicate PID reuse.
+pub const RECYCLED_PID_KEY_PREFIX: &str = "name:exited-pid:";
+
 fn evaluate_and_record_inner(
     store: &Store,
     config: &Config,
@@ -62,6 +65,7 @@ fn evaluate_and_record_inner(
         }
     }
 
+    let is_recycled_pid = obs.process_key.starts_with(RECYCLED_PID_KEY_PREFIX);
     let prior_process = store.get_process(&obs.process_key)?;
     let process_was_baselined = prior_process.as_ref().is_some_and(|p| p.baselined);
     let mut alerts = Vec::new();
@@ -136,21 +140,26 @@ fn evaluate_and_record_inner(
     // 3. Mode-specific learning vs monitoring evaluation.
     let (is_baselined, matched_rule_id) = match state.mode {
         OperatingMode::Learning => {
-            let domain_for_rule = domain_for_scope(obs, config.baseline_scope);
-            let rule = NewBaselineRule {
-                process_key: obs.process_key.clone(),
-                process_name: obs.process_name.clone(),
-                protocol: obs.protocol,
-                remote_ip: Some(obs.remote_ip.to_string()),
-                remote_domain: domain_for_rule,
-                remote_port: Some(obs.remote_port),
-                source: BaselineSource::Learned,
-                notes: None,
-                created_at: obs.observed_at,
-            };
-            let rule_id = store.add_baseline_rule(&rule)?;
-            store.touch_baseline_rule(rule_id, obs.observed_at)?;
-            (true, Some(rule_id))
+            if is_recycled_pid {
+                // Never auto-baseline a socket whose owning PID exited and was recycled before inspection.
+                (false, None)
+            } else {
+                let domain_for_rule = domain_for_scope(obs, config.baseline_scope);
+                let rule = NewBaselineRule {
+                    process_key: obs.process_key.clone(),
+                    process_name: obs.process_name.clone(),
+                    protocol: obs.protocol,
+                    remote_ip: Some(obs.remote_ip.to_string()),
+                    remote_domain: domain_for_rule,
+                    remote_port: Some(obs.remote_port),
+                    source: BaselineSource::Learned,
+                    notes: None,
+                    created_at: obs.observed_at,
+                };
+                let rule_id = store.add_baseline_rule(&rule)?;
+                store.touch_baseline_rule(rule_id, obs.observed_at)?;
+                (true, Some(rule_id))
+            }
         }
         OperatingMode::Monitoring => {
             if let Some(rule_id) = store.find_matching_baseline_rule(obs, config.baseline_scope)? {
@@ -228,7 +237,7 @@ fn evaluate_and_record_inner(
     };
 
     // 4. Persist process, aggregated destination, and (for new sessions) connection event.
-    let mark_proc_baselined = state.mode == OperatingMode::Learning;
+    let mark_proc_baselined = state.mode == OperatingMode::Learning && !is_recycled_pid;
     store.upsert_process(obs, mark_proc_baselined, record_event)?;
     store.upsert_destination(obs, is_baselined, record_event)?;
     if record_event {
@@ -305,15 +314,39 @@ pub fn trust_manual_destination(
     store.add_baseline_rule(&rule)
 }
 
-fn domain_for_scope(obs: &ObservedConnection, scope: BaselineScope) -> Option<String> {
+/// Computes the `remote_domain` value to store in a baseline rule for `(remote_hostname, remote_domain)`
+/// under `scope`, rejecting any unverified PTR hostnames and enforcing multi-tenant cloud deny-collapse rules.
+pub fn domain_for_host_and_domain(
+    remote_hostname: Option<&str>,
+    remote_domain: Option<&str>,
+    scope: BaselineScope,
+) -> Option<String> {
+    let verified_host = remote_hostname
+        .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
+        .filter(|h| crate::dns::is_verified_dns_hostname(h));
+    let verified_domain = remote_domain
+        .map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase())
+        .filter(|d| crate::dns::is_verified_dns_hostname(d))
+        .and_then(|d| crate::model::extract_registrable_domain(&d));
+
     match scope {
         BaselineScope::ExactIpPort => None,
-        BaselineScope::HostOrIpPort => obs.remote_hostname.clone(),
-        BaselineScope::DomainOrIpPort => obs
-            .remote_domain
-            .clone()
-            .or_else(|| obs.remote_hostname.clone()),
+        BaselineScope::HostOrIpPort => verified_host,
+        BaselineScope::DomainOrIpPort => verified_host
+            .as_deref()
+            .and_then(crate::model::extract_registrable_domain)
+            .or(verified_domain)
+            .or(verified_host),
     }
+}
+
+/// Computes the `remote_domain` value to store in a baseline rule for `obs` under `scope`.
+pub fn domain_for_scope(obs: &ObservedConnection, scope: BaselineScope) -> Option<String> {
+    domain_for_host_and_domain(
+        obs.remote_hostname.as_deref(),
+        obs.remote_domain.as_deref(),
+        scope,
+    )
 }
 
 fn format_dest(obs: &ObservedConnection) -> String {

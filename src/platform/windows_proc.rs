@@ -1,29 +1,33 @@
 //! Strictly read-only Windows process metadata inspector.
 //!
-//! Uses `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` and `QueryFullProcessImageNameW`
-//! with a read-only `CreateToolhelp32Snapshot` fallback so protected system processes still
-//! resolve a human-readable process name even without administrator elevation.
+//! Uses `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)`, `GetProcessTimes` (for deterministic
+//! PID-reuse verification against `MIB_TCP*ROW_OWNER_MODULE.liCreateTimestamp`), and
+//! `QueryFullProcessImageNameW` with a read-only `CreateToolhelp32Snapshot` fallback so protected
+//! system processes still resolve a human-readable process name without administrator elevation.
 
 use crate::model::{ProcessInfo, SignatureInfo, SignatureStatus};
 use crate::platform::windows_sig::WindowsSignatureVerifier;
-use crate::platform::{compute_file_sha256, FileCacheKey, ProcessInspector, SignatureVerifier};
-use std::collections::HashMap;
+use crate::platform::{
+    compute_file_sha256, BoundedLruMap, FileCacheKey, ProcessInspector, SignatureVerifier,
+};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, HANDLE,
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE,
     INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
-const TOOLHELP_REFRESH_INTERVAL: Duration = Duration::from_secs(3);
+const TOOLHELP_REFRESH_INTERVAL: Duration = Duration::from_millis(750);
+const HASH_CACHE_CAPACITY: usize = 2048;
+const TOOLHELP_CACHE_CAPACITY: usize = 4096;
 
 /// RAII wrapper ensuring Win32 `HANDLE`s are always closed on drop.
 struct ScopedHandle(HANDLE);
@@ -39,12 +43,12 @@ impl Drop for ScopedHandle {
     }
 }
 
-/// Read-only Windows process inspector with cached SHA-256 hashing and Authenticode checks.
+/// Read-only Windows process inspector with LRU-bounded SHA-256 hashing and Authenticode checks.
 #[derive(Debug)]
 pub struct WindowsProcessInspector {
     verifier: WindowsSignatureVerifier,
-    hash_cache: HashMap<FileCacheKey, String>,
-    toolhelp_names: HashMap<u32, String>,
+    hash_cache: BoundedLruMap<FileCacheKey, String>,
+    toolhelp_names: BoundedLruMap<u32, String>,
     toolhelp_updated: Option<Instant>,
 }
 
@@ -58,8 +62,8 @@ impl WindowsProcessInspector {
     pub fn new() -> Self {
         Self {
             verifier: WindowsSignatureVerifier::new(),
-            hash_cache: HashMap::new(),
-            toolhelp_names: HashMap::new(),
+            hash_cache: BoundedLruMap::new(HASH_CACHE_CAPACITY),
+            toolhelp_names: BoundedLruMap::new(TOOLHELP_CACHE_CAPACITY),
             toolhelp_updated: None,
         }
     }
@@ -83,7 +87,7 @@ impl WindowsProcessInspector {
         }
         let _guard = ScopedHandle(raw_snap);
 
-        let mut map = HashMap::new();
+        let mut fresh = BoundedLruMap::new(TOOLHELP_CACHE_CAPACITY);
         // SAFETY: `PROCESSENTRY32W` is a plain C struct; `dwSize` is initialized before use.
         let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
         entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
@@ -100,12 +104,12 @@ impl WindowsProcessInspector {
                 .to_string_lossy()
                 .into_owned();
             if !name.is_empty() {
-                map.insert(entry.th32ProcessID, name);
+                fresh.insert(entry.th32ProcessID, name);
             }
             // SAFETY: Continues iteration over valid ToolHelp snapshot.
             ok = unsafe { Process32NextW(raw_snap, &raw mut entry) };
         }
-        self.toolhelp_names = map;
+        self.toolhelp_names = fresh;
     }
 
     fn cached_sha256(&mut self, path: &Path) -> Option<String> {
@@ -114,9 +118,6 @@ impl WindowsProcessInspector {
             return Some(existing.clone());
         }
         let hash = compute_file_sha256(path).ok()?;
-        if self.hash_cache.len() > 2048 {
-            self.hash_cache.clear();
-        }
         self.hash_cache.insert(key, hash.clone());
         Some(hash)
     }
@@ -136,6 +137,7 @@ impl ProcessInspector for WindowsProcessInspector {
                     is_catalog_signed: false,
                     detail: Some("Kernel pseudo-process (PID 0)".to_string()),
                 },
+                create_time: None,
             };
         }
         if pid == 4 {
@@ -150,6 +152,7 @@ impl ProcessInspector for WindowsProcessInspector {
                     is_catalog_signed: false,
                     detail: Some("Windows Kernel System process (PID 4)".to_string()),
                 },
+                create_time: None,
             };
         }
 
@@ -183,10 +186,12 @@ impl ProcessInspector for WindowsProcessInspector {
                     is_catalog_signed: false,
                     detail,
                 },
+                create_time: None,
             };
         }
 
         let _guard = ScopedHandle(handle);
+        let create_time = query_process_creation_filetime(handle);
         let exe_path = query_full_process_image_name(handle);
 
         let name = exe_path
@@ -219,7 +224,46 @@ impl ProcessInspector for WindowsProcessInspector {
             exe_path,
             sha256,
             signature,
+            create_time,
         }
+    }
+}
+
+fn query_process_creation_filetime(handle: HANDLE) -> Option<u64> {
+    let mut creation = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut exit = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut kernel = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut user = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    // SAFETY: `handle` was opened with `PROCESS_QUERY_LIMITED_INFORMATION` and all out-pointers are valid.
+    let ok = unsafe {
+        GetProcessTimes(
+            handle,
+            &raw mut creation,
+            &raw mut exit,
+            &raw mut kernel,
+            &raw mut user,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let ticks = (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
+    if ticks == 0 {
+        None
+    } else {
+        Some(ticks)
     }
 }
 

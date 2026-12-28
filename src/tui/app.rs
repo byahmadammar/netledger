@@ -76,6 +76,34 @@ pub enum AppAction {
     },
 }
 
+/// Maximum rows fetched per persisted SQLite table view in the interactive TUI.
+pub const TUI_VIEW_ROW_CAP: usize = 500;
+
+/// Point-in-time snapshot of persisted SQLite views captured on the background worker thread.
+#[derive(Debug, Clone)]
+pub struct StoreSnapshot {
+    pub alerts: Vec<Alert>,
+    pub processes: Vec<ProcessRecord>,
+    pub baseline_rules: Vec<BaselineRule>,
+    pub stats: LedgerStats,
+}
+
+impl StoreSnapshot {
+    /// Queries the top [`TUI_VIEW_ROW_CAP`] rows of each TUI view plus summary stats from `store`.
+    pub fn capture(store: &Store) -> StoreResult<Self> {
+        let filter = QueryFilter {
+            limit: Some(TUI_VIEW_ROW_CAP),
+            ..QueryFilter::default()
+        };
+        Ok(Self {
+            alerts: store.query_alerts(&filter)?,
+            processes: store.query_processes(&filter)?,
+            baseline_rules: store.query_baseline_rules(&filter)?,
+            stats: store.stats()?,
+        })
+    }
+}
+
 /// Complete state of the interactive NetLedger TUI.
 #[derive(Debug)]
 pub struct TuiApp {
@@ -119,8 +147,16 @@ impl TuiApp {
         }
     }
 
-    /// Applies the latest poll report and refreshes cached SQLite views.
+    /// Applies the latest poll report and refreshes cached SQLite views synchronously.
     pub fn apply_poll(&mut self, report: PollReport, store: &Store) -> StoreResult<()> {
+        let snapshot = StoreSnapshot::capture(store)?;
+        self.apply_poll_snapshot(report, snapshot);
+        Ok(())
+    }
+
+    /// Applies a pre-captured `(PollReport, StoreSnapshot)` delivered from the background worker
+    /// thread without performing any blocking I/O on the UI thread.
+    pub fn apply_poll_snapshot(&mut self, report: PollReport, snapshot: StoreSnapshot) {
         self.last_poll_at = Some(report.observed_at);
         self.live_connections = report.active_connections;
         if report.auto_locked_baseline {
@@ -133,20 +169,22 @@ impl TuiApp {
                 if count == 1 { "" } else { "s" }
             ));
         }
-        self.refresh_from_store(store)
+        self.apply_store_snapshot(snapshot);
+    }
+
+    /// Applies a pre-captured [`StoreSnapshot`] without touching SQLite on the UI thread.
+    pub fn apply_store_snapshot(&mut self, snapshot: StoreSnapshot) {
+        self.alerts = snapshot.alerts;
+        self.processes = snapshot.processes;
+        self.baseline_rules = snapshot.baseline_rules;
+        self.stats = snapshot.stats;
+        self.clamp_selections();
     }
 
     /// Reloads persisted tables and ledger stats from SQLite.
     pub fn refresh_from_store(&mut self, store: &Store) -> StoreResult<()> {
-        let filter = QueryFilter {
-            limit: Some(500),
-            ..QueryFilter::default()
-        };
-        self.alerts = store.query_alerts(&filter)?;
-        self.processes = store.query_processes(&filter)?;
-        self.baseline_rules = store.query_baseline_rules(&filter)?;
-        self.stats = store.stats()?;
-        self.clamp_selections();
+        let snapshot = StoreSnapshot::capture(store)?;
+        self.apply_store_snapshot(snapshot);
         Ok(())
     }
 
