@@ -278,6 +278,9 @@ pub struct ProcessInfo {
     pub exe_path: Option<String>,
     pub sha256: Option<String>,
     pub signature: SignatureInfo,
+    /// Optional OS process creation timestamp (100-ns Windows `FILETIME` ticks) used to detect PID reuse.
+    #[serde(default)]
+    pub create_time: Option<u64>,
 }
 
 impl ProcessInfo {
@@ -301,6 +304,16 @@ pub fn canonical_process_key(exe_path: Option<&str>, name: &str) -> String {
     format!("name:{}", name.trim().to_ascii_lowercase())
 }
 
+/// Extracts the executable basename from a Windows (`\`) or Unix (`/`) path cross-platform.
+pub fn extract_process_basename(path_or_name: &str) -> &str {
+    let trimmed = path_or_name.trim().trim_end_matches(['\\', '/']);
+    trimmed
+        .rsplit(['\\', '/'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| path_or_name.trim())
+}
+
 /// Raw socket record returned by the OS network table collector before enrichment.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RawConnection {
@@ -311,6 +324,9 @@ pub struct RawConnection {
     pub remote_ip: IpAddr,
     pub remote_port: u16,
     pub state: ConnectionState,
+    /// Optional OS socket creation timestamp (100-ns Windows `FILETIME` ticks from `MIB_TCP*ROW_OWNER_MODULE`).
+    #[serde(default)]
+    pub socket_create_time: Option<u64>,
 }
 
 /// Socket tuple uniquely identifying an active connection instance for diffing across polls.
@@ -770,9 +786,41 @@ pub struct QueryFilter {
     pub limit: Option<usize>,
 }
 
+/// Multi-tenant cloud, CDN, tunnel, and dynamic-DNS suffixes that must NEVER collapse
+/// to a shared regional or provider suffix (e.g. `compute-1.amazonaws.com`,
+/// `bc.googleusercontent.com`, `a.run.app`, `akamaitechnologies.com`).
+///
+/// Hostnames under any of these suffixes retain their full normalized FQDN (and bare
+/// apex matches return `None`), preventing one learned cloud IP from whitelisting an
+/// entire cloud provider or region.
+const DENY_COLLAPSE_SUFFIXES: &[&str] = &[
+    "amazonaws.com",
+    "googleusercontent.com",
+    "akamaitechnologies.com",
+    "akamaiedge.net",
+    "akamaihd.net",
+    "1e100.net",
+    "cloudapp.azure.com",
+    "cloudapp.net",
+    "azurewebsites.net",
+    "azurefd.net",
+    "azurecontainer.io",
+    "ngrok-free.app",
+    "ngrok.app",
+    "ngrok.io",
+    "trycloudflare.com",
+    "run.app",
+    "fly.dev",
+    "onrender.com",
+    "duckdns.org",
+    "ddns.net",
+    "workers.dev",
+    "pages.dev",
+    "herokuapp.com",
+];
+
 /// Common multi-label public and shared-hosting suffixes where the registrable domain
-/// requires 3 labels (`<tenant>.<suffix>`) instead of 2, preventing overly broad trust
-/// rules across multi-tenant cloud infrastructure.
+/// requires `<tenant>.<suffix>` (`suffix_labels + 1`) instead of 2 labels.
 const MULTI_LABEL_SUFFIXES: &[&str] = &[
     // Country-code second-level domains
     "co.uk",
@@ -810,33 +858,30 @@ const MULTI_LABEL_SUFFIXES: &[&str] = &[
     "co.kr",
     "com.tw",
     "com.hk",
-    // Multi-tenant cloud / CDN / hosting suffixes (never collapse to apex!)
-    "amazonaws.com",
+    // Tenant-scoped shared hosting / CDN suffixes (`<tenant>.<suffix>`)
     "cloudfront.net",
-    "azurewebsites.net",
-    "cloudapp.net",
     "blob.core.windows.net",
-    "googleusercontent.com",
     "appspot.com",
     "storage.googleapis.com",
     "github.io",
     "githubusercontent.com",
     "netlify.app",
     "vercel.app",
-    "workers.dev",
-    "pages.dev",
-    "herokuapp.com",
     "fastly.net",
-    "akamaiedge.net",
-    "akamaihd.net",
 ];
 
-/// Extracts a normalized registrable domain from a reverse-DNS hostname.
+/// Extracts a normalized registrable domain from a verified reverse-DNS hostname.
 ///
-/// Returns `None` for empty strings, single-label hostnames, or raw IP literals.
+/// - Returns `None` for empty strings, whitespace-containing strings, single-label
+///   hostnames, raw IP literals, or bare multi-tenant cloud suffixes.
+/// - Preserves the full normalized FQDN for multi-tenant cloud/CDN/tunnel/DDNS suffixes
+///   in `DENY_COLLAPSE_SUFFIXES` so learning one cloud VM never trusts neighboring tenants.
 pub fn extract_registrable_domain(hostname: &str) -> Option<String> {
     let cleaned = hostname.trim().trim_end_matches('.').to_ascii_lowercase();
-    if cleaned.is_empty() || cleaned.parse::<IpAddr>().is_ok() {
+    if cleaned.is_empty()
+        || cleaned.contains(char::is_whitespace)
+        || cleaned.parse::<IpAddr>().is_ok()
+    {
         return None;
     }
 
@@ -845,15 +890,32 @@ pub fn extract_registrable_domain(hostname: &str) -> Option<String> {
         return None;
     }
 
-    // Check longest matching multi-label suffix first.
+    // Never collapse multi-tenant cloud, CDN, tunnel, or dynamic-DNS hostnames.
+    for suffix in DENY_COLLAPSE_SUFFIXES {
+        let suffix_labels: Vec<&str> = suffix.split('.').collect();
+        if labels.len() >= suffix_labels.len()
+            && labels[labels.len() - suffix_labels.len()..] == suffix_labels[..]
+        {
+            if labels.len() == suffix_labels.len() {
+                return None;
+            }
+            return Some(labels.join("."));
+        }
+    }
+
+    // Check longest matching multi-label suffix next.
     let mut best_suffix_labels = 1usize;
     for suffix in MULTI_LABEL_SUFFIXES {
         let suffix_labels: Vec<&str> = suffix.split('.').collect();
-        if labels.len() > suffix_labels.len()
+        if labels.len() >= suffix_labels.len()
             && labels[labels.len() - suffix_labels.len()..] == suffix_labels[..]
-            && suffix_labels.len() > best_suffix_labels
         {
-            best_suffix_labels = suffix_labels.len();
+            if labels.len() == suffix_labels.len() {
+                return None;
+            }
+            if suffix_labels.len() > best_suffix_labels {
+                best_suffix_labels = suffix_labels.len();
+            }
         }
     }
 
@@ -866,7 +928,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn canonical_process_key_normalizes_case_and_separators() {
+    fn canonical_process_key_and_basename_normalize_cross_platform() {
         let k1 = canonical_process_key(Some("C:/Program Files/App/Tool.EXE"), "Tool.EXE");
         let k2 = canonical_process_key(Some(r"c:\program files\app\tool.exe"), "tool.exe");
         assert_eq!(k1, k2);
@@ -874,6 +936,14 @@ mod tests {
 
         let k3 = canonical_process_key(None, "System");
         assert_eq!(k3, "name:system");
+
+        assert_eq!(extract_process_basename(r"C:\Tools\git.exe"), "git.exe");
+        assert_eq!(
+            extract_process_basename(r"C:\Program Files\App\agent.exe\"),
+            "agent.exe"
+        );
+        assert_eq!(extract_process_basename("/usr/local/bin/curl"), "curl");
+        assert_eq!(extract_process_basename("svchost.exe"), "svchost.exe");
     }
 
     #[test]
@@ -903,6 +973,56 @@ mod tests {
         assert_eq!(extract_registrable_domain("1.1.1.1"), None);
         assert_eq!(extract_registrable_domain("2001:4860:4860::8888"), None);
         assert_eq!(extract_registrable_domain("localhost"), None);
+    }
+
+    #[test]
+    fn extract_registrable_domain_denies_multi_tenant_cloud_and_tunnel_collapse() {
+        let must_keep_full_fqdn = [
+            "ec2-54-12-34-56.compute-1.amazonaws.com",
+            "ec2-3-120-1-2.eu-central-1.compute.amazonaws.com",
+            "my-bucket.s3.us-east-1.amazonaws.com",
+            "12.34.56.78.bc.googleusercontent.com",
+            "a23-45-67-89.deploy.static.akamaitechnologies.com",
+            "fra16s52-in-f14.1e100.net",
+            "vm1.eastus.cloudapp.azure.com",
+            "app.scm.azurewebsites.net",
+            "ep.z01.azurefd.net",
+            "c1.eastus.azurecontainer.io",
+            "abc-123.ngrok-free.app",
+            "tunnel-xyz.trycloudflare.com",
+            "svc-hash-uc.a.run.app",
+            "c2-app.fly.dev",
+            "c2-app.onrender.com",
+            "attacker.duckdns.org",
+            "attacker.ddns.net",
+            "worker.acct.workers.dev",
+            "preview.proj.pages.dev",
+            "stage.myapp.herokuapp.com",
+        ];
+        for host in must_keep_full_fqdn {
+            assert_eq!(
+                extract_registrable_domain(host).as_deref(),
+                Some(host),
+                "cloud/tunnel host {host} must never collapse to a shared regional/provider domain"
+            );
+        }
+
+        // Bare multi-tenant suffixes must never be accepted as a tenant domain.
+        for bare in [
+            "amazonaws.com",
+            "googleusercontent.com",
+            "akamaitechnologies.com",
+            "1e100.net",
+            "cloudapp.azure.com",
+            "run.app",
+            "co.uk",
+        ] {
+            assert_eq!(
+                extract_registrable_domain(bare),
+                None,
+                "bare public/cloud suffix {bare} must return None"
+            );
+        }
     }
 
     #[test]

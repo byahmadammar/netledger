@@ -251,7 +251,11 @@ fn alert_dedup_cooldown_promotion_and_event_pruning() {
 
     // Promote alert_id_2 into baseline
     let rule_id = store
-        .promote_alert_to_baseline(alert_id_2, t0 + ChronoDuration::seconds(905))
+        .promote_alert_to_baseline(
+            alert_id_2,
+            BaselineScope::DomainOrIpPort,
+            t0 + ChronoDuration::seconds(905),
+        )
         .unwrap()
         .expect("alert should exist");
     assert!(rule_id > 0);
@@ -465,7 +469,11 @@ fn sqlite_mutations_roll_back_atomically_and_export_preserves_existing_file_on_e
         )
         .unwrap();
     assert!(store
-        .promote_alert_to_baseline(alert_id, t0 + ChronoDuration::seconds(15))
+        .promote_alert_to_baseline(
+            alert_id,
+            BaselineScope::DomainOrIpPort,
+            t0 + ChronoDuration::seconds(15),
+        )
         .is_err());
     raw_conn.execute_batch("DROP TRIGGER fail_br;").unwrap();
     assert_eq!(
@@ -559,6 +567,278 @@ fn sqlite_mutations_roll_back_atomically_and_export_preserves_existing_file_on_e
         .filter(|e| e.file_name().to_string_lossy().contains("netledger-tmp"))
         .collect();
     assert!(leaked.is_empty(), "temp file leaked: {leaked:?}");
+}
+
+#[test]
+fn promote_alert_honors_baseline_scope_and_rejects_unverified_ptr() {
+    let store = Store::open_in_memory(Duration::ZERO).unwrap();
+    let t0 = Utc::now();
+
+    let mk_alert = |ip: &str, host: Option<&str>, dom: Option<&str>| NewAlert {
+        kind: AlertKind::NewDestination,
+        severity: AlertSeverity::Medium,
+        process_key: r"c:\apps\client.exe".to_string(),
+        process_name: "client.exe".to_string(),
+        exe_path: Some(r"C:\Apps\client.exe".to_string()),
+        signature_status: SignatureStatus::SignedTrusted,
+        signer: Some("Vendor".to_string()),
+        protocol: Protocol::Tcp4,
+        remote_ip: ip.to_string(),
+        remote_hostname: host.map(str::to_string),
+        remote_domain: dom.map(str::to_string),
+        remote_port: 443,
+        reason: "Unfamiliar destination".to_string(),
+        observed_at: t0,
+    };
+
+    let AlertOutcome::Created(id_exact) = store
+        .record_or_bump_alert(
+            &mk_alert(
+                "198.51.100.1",
+                Some("api.vendor.example"),
+                Some("vendor.example"),
+            ),
+            Duration::ZERO,
+        )
+        .unwrap()
+    else {
+        panic!("expected Created");
+    };
+    let rule_exact = store
+        .promote_alert_to_baseline(id_exact, BaselineScope::ExactIpPort, t0)
+        .unwrap()
+        .unwrap();
+
+    let AlertOutcome::Created(id_host) = store
+        .record_or_bump_alert(
+            &mk_alert(
+                "198.51.100.2",
+                Some("sub.vendor.example"),
+                Some("vendor.example"),
+            ),
+            Duration::ZERO,
+        )
+        .unwrap()
+    else {
+        panic!("expected Created");
+    };
+    let rule_host = store
+        .promote_alert_to_baseline(id_host, BaselineScope::HostOrIpPort, t0)
+        .unwrap()
+        .unwrap();
+
+    let AlertOutcome::Created(id_spoof) = store
+        .record_or_bump_alert(
+            &mk_alert(
+                "203.0.113.99",
+                Some("api.github.com (unverified ptr)"),
+                None,
+            ),
+            Duration::ZERO,
+        )
+        .unwrap()
+    else {
+        panic!("expected Created");
+    };
+    let rule_spoof = store
+        .promote_alert_to_baseline(id_spoof, BaselineScope::DomainOrIpPort, t0)
+        .unwrap()
+        .unwrap();
+
+    let rules = store.query_baseline_rules(&QueryFilter::default()).unwrap();
+    let r_exact = rules.iter().find(|r| r.id == rule_exact).unwrap();
+    assert_eq!(
+        r_exact.remote_domain, None,
+        "ExactIpPort promotion must never populate remote_domain"
+    );
+
+    let r_host = rules.iter().find(|r| r.id == rule_host).unwrap();
+    assert_eq!(
+        r_host.remote_domain.as_deref(),
+        Some("sub.vendor.example"),
+        "HostOrIpPort promotion must keep exact hostname rather than registrable apex"
+    );
+
+    let r_spoof = rules.iter().find(|r| r.id == rule_spoof).unwrap();
+    assert_eq!(
+        r_spoof.remote_domain, None,
+        "Promoting an alert with an unverified PTR must never trust the spoofed hostname"
+    );
+}
+
+#[test]
+fn purge_older_than_preserves_open_alerts_and_db_enables_incremental_auto_vacuum() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("retention.db");
+    let store = Store::open(&db_path, Duration::ZERO).unwrap();
+
+    // Verify PRAGMA auto_vacuum = INCREMENTAL (2) is enabled on disk-backed databases.
+    let raw_conn = rusqlite::Connection::open(&db_path).unwrap();
+    let auto_vac: i64 = raw_conn
+        .query_row("PRAGMA auto_vacuum;", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(auto_vac, 2, "expected auto_vacuum = INCREMENTAL (2)");
+
+    let t_old = Utc::now() - ChronoDuration::days(120);
+    let cutoff = Utc::now() - ChronoDuration::days(30);
+
+    // 1. Old baselined process + old unbaselined process (resolved alert) + old unbaselined process (OPEN alert)
+    let mut baselined_obs = sample_obs(
+        "trusted.exe",
+        r"C:\Apps\trusted.exe",
+        [140, 82, 121, 4],
+        Some("api.github.com"),
+        Some("github.com"),
+        443,
+        SignatureStatus::SignedTrusted,
+    );
+    baselined_obs.observed_at = t_old;
+    store.upsert_process(&baselined_obs, true, true).unwrap();
+    store
+        .upsert_destination(&baselined_obs, true, true)
+        .unwrap();
+    store.insert_connection_event(&baselined_obs, true).unwrap();
+
+    let mut resolved_obs = sample_obs(
+        "ephemeral.exe",
+        r"C:\Temp\ephemeral.exe",
+        [198, 51, 100, 11],
+        None,
+        None,
+        8080,
+        SignatureStatus::Unsigned,
+    );
+    resolved_obs.observed_at = t_old;
+    store.upsert_process(&resolved_obs, false, true).unwrap();
+    store
+        .upsert_destination(&resolved_obs, false, true)
+        .unwrap();
+    store.insert_connection_event(&resolved_obs, false).unwrap();
+    let AlertOutcome::Created(ack_id) = store
+        .record_or_bump_alert(
+            &NewAlert {
+                kind: AlertKind::NewProcess,
+                severity: AlertSeverity::High,
+                process_key: resolved_obs.process_key.clone(),
+                process_name: resolved_obs.process_name.clone(),
+                exe_path: resolved_obs.exe_path.clone(),
+                signature_status: SignatureStatus::Unsigned,
+                signer: None,
+                protocol: Protocol::Tcp4,
+                remote_ip: "198.51.100.11".to_string(),
+                remote_hostname: None,
+                remote_domain: None,
+                remote_port: 8080,
+                reason: "Old acknowledged alert".to_string(),
+                observed_at: t_old,
+            },
+            Duration::ZERO,
+        )
+        .unwrap()
+    else {
+        panic!("expected Created");
+    };
+    store
+        .update_alert_status(ack_id, AlertStatus::Acknowledged)
+        .unwrap();
+
+    let AlertOutcome::Created(open_id) = store
+        .record_or_bump_alert(
+            &NewAlert {
+                kind: AlertKind::NewDestination,
+                severity: AlertSeverity::High,
+                process_key: baselined_obs.process_key.clone(),
+                process_name: baselined_obs.process_name.clone(),
+                exe_path: baselined_obs.exe_path.clone(),
+                signature_status: SignatureStatus::SignedTrusted,
+                signer: None,
+                protocol: Protocol::Tcp4,
+                remote_ip: "203.0.113.200".to_string(),
+                remote_hostname: None,
+                remote_domain: None,
+                remote_port: 4444,
+                reason: "Unreviewed open alert must survive purge_older_than".to_string(),
+                observed_at: t_old,
+            },
+            Duration::ZERO,
+        )
+        .unwrap()
+    else {
+        panic!("expected Created");
+    };
+
+    // Automatic retention pass + incremental reclaim
+    let auto_summary = store.prune_stale_history(cutoff).unwrap();
+    store.incremental_reclaim(256).unwrap();
+    assert_eq!(auto_summary.events_deleted, 2);
+    assert_eq!(auto_summary.alerts_deleted, 1);
+    assert_eq!(auto_summary.destinations_deleted, 1);
+    assert_eq!(auto_summary.processes_deleted, 1);
+
+    // Open alert and baselined process MUST still exist!
+    assert!(
+        store.get_alert(open_id).unwrap().is_some(),
+        "open unreviewed alert must be preserved by automatic retention"
+    );
+    assert!(store.get_alert(ack_id).unwrap().is_none());
+    assert!(
+        store
+            .get_process(&baselined_obs.process_key)
+            .unwrap()
+            .is_some(),
+        "baselined process hash reference must survive retention"
+    );
+    assert!(store
+        .get_process(&resolved_obs.process_key)
+        .unwrap()
+        .is_none());
+
+    // Manual `purge_older_than` MUST also preserve the open alert!
+    let purge_summary = store.purge_older_than(cutoff).unwrap();
+    assert_eq!(purge_summary.alerts_deleted, 0);
+    assert_eq!(
+        store.get_alert(open_id).unwrap().unwrap().status,
+        AlertStatus::Open,
+        "purge_older_than must never delete open unreviewed alerts"
+    );
+}
+
+#[test]
+fn migration_deduplicates_legacy_mixed_case_baseline_domains() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("legacy_case_dups.db");
+
+    {
+        let store = Store::open(&db_path, Duration::ZERO).unwrap();
+        let _ = store;
+    }
+
+    // Inject two legacy baseline rules differing only by case/trailing dot on `remote_domain`.
+    let raw_conn = rusqlite::Connection::open(&db_path).unwrap();
+    let now = Utc::now().to_rfc3339();
+    raw_conn
+        .execute(
+            "INSERT INTO baseline_rules (process_key, process_name, protocol, remote_ip, remote_domain, remote_port, source, notes, created_at)
+             VALUES (?1, 'Code.exe', 'tcp4', NULL, 'github.com', 443, 'manual', NULL, ?2)",
+            rusqlite::params![r"c:\apps\code.exe", now],
+        )
+        .unwrap();
+    raw_conn
+        .execute(
+            "INSERT INTO baseline_rules (process_key, process_name, protocol, remote_ip, remote_domain, remote_port, source, notes, created_at)
+             VALUES (?1, 'Code.exe', 'tcp4', NULL, 'GitHub.COM.', 443, 'manual', NULL, ?2)",
+            rusqlite::params![r"c:\apps\code.exe", now],
+        )
+        .unwrap();
+    drop(raw_conn);
+
+    // Re-opening must succeed without violating `idx_baseline_unique`, leaving a single canonical rule.
+    let reopened = Store::open(&db_path, Duration::ZERO).unwrap();
+    let rules = reopened
+        .query_baseline_rules(&QueryFilter::default())
+        .unwrap();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].remote_domain.as_deref(), Some("github.com"));
 }
 
 #[cfg(unix)]

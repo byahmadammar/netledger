@@ -132,6 +132,8 @@ CREATE INDEX IF NOT EXISTS idx_events_remote_ip ON connection_events(remote_ip);
 CREATE INDEX IF NOT EXISTS idx_destinations_last_seen ON destinations(last_seen_at DESC);
 CREATE INDEX IF NOT EXISTS idx_destinations_process ON destinations(process_key);
 CREATE INDEX IF NOT EXISTS idx_baseline_process ON baseline_rules(process_key);
+CREATE INDEX IF NOT EXISTS idx_baseline_ip_lookup ON baseline_rules(process_key, protocol, remote_ip);
+CREATE INDEX IF NOT EXISTS idx_baseline_domain_lookup ON baseline_rules(process_key, protocol, remote_domain);
 CREATE INDEX IF NOT EXISTS idx_alerts_status_last_seen ON alerts(status, last_seen_at DESC);
 CREATE INDEX IF NOT EXISTS idx_alerts_dedup ON alerts(kind, process_key, protocol, remote_ip, remote_port, status);
 ";
@@ -204,20 +206,13 @@ impl Store {
             if !parent.as_os_str().is_empty() {
                 let existed = parent.exists();
                 std::fs::create_dir_all(parent)?;
-                #[cfg(unix)]
                 if !existed {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ =
-                        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+                    let _ = crate::platform::restrict_path_owner_only(parent, true);
                 }
             }
         }
         let conn = Connection::open(path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-        }
+        let _ = crate::platform::restrict_path_owner_only(path, false);
         let mut store = Self { conn };
         store.configure_pragmas(false)?;
         store.migrate(default_learning_duration, Utc::now())?;
@@ -238,6 +233,10 @@ impl Store {
         self.conn.busy_timeout(Duration::from_secs(5))?;
         self.conn.pragma_update(None, "secure_delete", "ON")?;
         if !in_memory {
+            // Configure incremental auto-vacuum before creating tables so pages freed by
+            // automatic 6-hour retention can be reclaimed incrementally without full VACUUM stalls.
+            self.conn
+                .pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
             self.conn.pragma_update(None, "journal_mode", "WAL")?;
             self.conn.pragma_update(None, "synchronous", "NORMAL")?;
         }
@@ -295,6 +294,24 @@ impl Store {
                     params![CURRENT_SCHEMA_VERSION, now.to_rfc3339()],
                 )?;
             }
+
+            // Ensure any pre-existing `remote_domain` values are canonicalized to lowercase
+            // without trailing dots so direct indexed `remote_domain = ?` lookups always match.
+            // Use `UPDATE OR IGNORE` + cleanup `DELETE` so legacy DBs with case-duplicate rules
+            // never trip `idx_baseline_unique`.
+            store.conn.execute(
+                "UPDATE OR IGNORE baseline_rules
+                 SET remote_domain = RTRIM(LOWER(TRIM(remote_domain)), '.')
+                 WHERE remote_domain IS NOT NULL
+                   AND remote_domain != RTRIM(LOWER(TRIM(remote_domain)), '.')",
+                [],
+            )?;
+            store.conn.execute(
+                "DELETE FROM baseline_rules
+                 WHERE remote_domain IS NOT NULL
+                   AND remote_domain != RTRIM(LOWER(TRIM(remote_domain)), '.')",
+                [],
+            )?;
 
             // Initialize baseline metadata on brand-new databases.
             let has_mode: Option<String> = store
@@ -598,7 +615,8 @@ impl Store {
         let norm_domain = rule
             .remote_domain
             .as_deref()
-            .map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase());
+            .map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase())
+            .filter(|d| crate::dns::is_verified_dns_hostname(d));
 
         self.with_savepoint(|store| {
             store.conn.execute(
@@ -685,6 +703,9 @@ impl Store {
     }
 
     /// Checks whether an observed connection matches an existing baseline rule under `scope`.
+    ///
+    /// Unverified PTR hostnames (those that failed `FCrDNS`) are never permitted to match
+    /// hostname or registrable-domain baseline rules.
     pub fn find_matching_baseline_rule(
         &self,
         obs: &ObservedConnection,
@@ -695,11 +716,13 @@ impl Store {
         let host_lc = obs
             .remote_hostname
             .as_deref()
-            .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase());
+            .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
+            .filter(|h| crate::dns::is_verified_dns_hostname(h));
         let domain_lc = obs
             .remote_domain
             .as_deref()
-            .map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase());
+            .map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase())
+            .filter(|d| crate::dns::is_verified_dns_hostname(d));
 
         // 1. Exact IP (+ port or wildcard port) always matches in every scope.
         if let Some(id) = self
@@ -719,7 +742,9 @@ impl Store {
             return Ok(Some(id));
         }
 
-        // 2. Hostname match (HostOrIpPort and DomainOrIpPort).
+        // 2. Verified hostname match (HostOrIpPort and DomainOrIpPort).
+        // `baseline_rules.remote_domain` is always normalized to lowercase on write/migration,
+        // allowing indexed `remote_domain = ?3` lookup without `LOWER(...)`.
         if matches!(
             scope,
             BaselineScope::HostOrIpPort | BaselineScope::DomainOrIpPort
@@ -731,7 +756,7 @@ impl Store {
                         "SELECT id FROM baseline_rules
                          WHERE process_key = ?1
                            AND protocol = ?2
-                           AND LOWER(remote_domain) = ?3
+                           AND remote_domain = ?3
                            AND (remote_port IS NULL OR remote_port = ?4)
                          LIMIT 1",
                         params![obs.process_key, obs.protocol.as_str(), host, port],
@@ -744,7 +769,7 @@ impl Store {
             }
         }
 
-        // 3. Registrable domain match (DomainOrIpPort only).
+        // 3. Verified registrable domain match (DomainOrIpPort only).
         if scope == BaselineScope::DomainOrIpPort {
             if let Some(ref domain) = domain_lc {
                 if let Some(id) = self
@@ -753,7 +778,7 @@ impl Store {
                         "SELECT id FROM baseline_rules
                          WHERE process_key = ?1
                            AND protocol = ?2
-                           AND LOWER(remote_domain) = ?3
+                           AND remote_domain = ?3
                            AND (remote_port IS NULL OR remote_port = ?4)
                          LIMIT 1",
                         params![obs.process_key, obs.protocol.as_str(), domain, port],
@@ -795,13 +820,17 @@ impl Store {
             scope,
             BaselineScope::HostOrIpPort | BaselineScope::DomainOrIpPort
         ) {
-            if let Some(ref host) = obs.remote_hostname {
-                let host_lc = host.trim().trim_end_matches('.').to_ascii_lowercase();
+            if let Some(host_lc) = obs
+                .remote_hostname
+                .as_deref()
+                .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
+                .filter(|h| crate::dns::is_verified_dns_hostname(h))
+            {
                 let hit: Option<i64> = self
                     .conn
                     .query_row(
                         "SELECT id FROM baseline_rules
-                         WHERE process_key = ?1 AND protocol = ?2 AND LOWER(remote_domain) = ?3
+                         WHERE process_key = ?1 AND protocol = ?2 AND remote_domain = ?3
                          LIMIT 1",
                         params![obs.process_key, obs.protocol.as_str(), host_lc],
                         |r| r.get(0),
@@ -814,13 +843,17 @@ impl Store {
         }
 
         if scope == BaselineScope::DomainOrIpPort {
-            if let Some(ref dom) = obs.remote_domain {
-                let dom_lc = dom.trim().trim_end_matches('.').to_ascii_lowercase();
+            if let Some(dom_lc) = obs
+                .remote_domain
+                .as_deref()
+                .map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase())
+                .filter(|d| crate::dns::is_verified_dns_hostname(d))
+            {
                 let hit: Option<i64> = self
                     .conn
                     .query_row(
                         "SELECT id FROM baseline_rules
-                         WHERE process_key = ?1 AND protocol = ?2 AND LOWER(remote_domain) = ?3
+                         WHERE process_key = ?1 AND protocol = ?2 AND remote_domain = ?3
                          LIMIT 1",
                         params![obs.process_key, obs.protocol.as_str(), dom_lc],
                         |r| r.get(0),
@@ -889,8 +922,8 @@ impl Store {
                            AND (
                                (r.remote_ip IS NOT NULL AND r.remote_ip = destinations.remote_ip)
                                OR (r.remote_domain IS NOT NULL AND (
-                                   LOWER(destinations.remote_domain) = LOWER(r.remote_domain)
-                                   OR LOWER(destinations.remote_hostname) = LOWER(r.remote_domain)
+                                   LOWER(destinations.remote_domain) = r.remote_domain
+                                   OR LOWER(destinations.remote_hostname) = r.remote_domain
                                ))
                            )
                      ) THEN 1
@@ -1089,10 +1122,11 @@ impl Store {
     }
 
     /// Marks an alert as `Trusted` and adds a corresponding `PromotedFromAlert` baseline rule
-    /// atomically within a single transaction.
+    /// honoring `scope` atomically within a single transaction.
     pub fn promote_alert_to_baseline(
         &self,
         alert_id: i64,
+        scope: BaselineScope,
         now: DateTime<Utc>,
     ) -> StoreResult<Option<i64>> {
         self.with_savepoint(|store| {
@@ -1100,12 +1134,17 @@ impl Store {
                 return Ok(None);
             };
             store.update_alert_status(alert_id, AlertStatus::Trusted)?;
+            let remote_domain = crate::baseline::domain_for_host_and_domain(
+                alert.remote_hostname.as_deref(),
+                alert.remote_domain.as_deref(),
+                scope,
+            );
             let rule = NewBaselineRule {
                 process_key: alert.process_key.clone(),
                 process_name: alert.process_name.clone(),
                 protocol: alert.protocol,
                 remote_ip: Some(alert.remote_ip.clone()),
-                remote_domain: alert.remote_domain.clone().or(alert.remote_hostname),
+                remote_domain,
                 remote_port: Some(alert.remote_port),
                 source: BaselineSource::PromotedFromAlert,
                 notes: Some(format!("Promoted from alert #{alert_id}")),
@@ -1449,41 +1488,128 @@ impl Store {
         Ok(deleted)
     }
 
-    /// Securely purges historical connection events, stale destinations, and resolved alerts
-    /// older than `cutoff`, then truncates the WAL and runs `VACUUM` with `secure_delete=ON`.
-    pub fn purge_older_than(&self, cutoff: DateTime<Utc>) -> StoreResult<PurgeSummary> {
+    /// Automatic periodic retention pass: atomically prunes raw `connection_events`, resolved
+    /// `alerts` (`status != 'open'`), unbaselined `destinations`, and inactive unbaselined
+    /// `processes` older than `cutoff` without ever deleting open alerts or baselined process hashes.
+    pub fn prune_stale_history(&self, cutoff: DateTime<Utc>) -> StoreResult<PurgeSummary> {
         let cutoff_str = cutoff.to_rfc3339();
-        let events_deleted = self.conn.execute(
-            "DELETE FROM connection_events WHERE observed_at < ?1",
-            [&cutoff_str],
-        )?;
-        let alerts_deleted = self
-            .conn
-            .execute("DELETE FROM alerts WHERE last_seen_at < ?1", [&cutoff_str])?;
-        let destinations_deleted = self.conn.execute(
-            "DELETE FROM destinations WHERE last_seen_at < ?1",
-            [&cutoff_str],
-        )?;
-        self.reclaim_deleted_pages()?;
-        Ok(PurgeSummary {
-            events_deleted,
-            alerts_deleted,
-            destinations_deleted,
+        self.with_savepoint(|store| {
+            let events_deleted = store.conn.execute(
+                "DELETE FROM connection_events WHERE observed_at < ?1",
+                [&cutoff_str],
+            )?;
+            let alerts_deleted = store.conn.execute(
+                "DELETE FROM alerts WHERE status != 'open' AND last_seen_at < ?1",
+                [&cutoff_str],
+            )?;
+            let destinations_deleted = store.conn.execute(
+                "DELETE FROM destinations WHERE is_baselined = 0 AND last_seen_at < ?1",
+                [&cutoff_str],
+            )?;
+            let processes_deleted = store.conn.execute(
+                "DELETE FROM processes
+                 WHERE baselined = 0
+                   AND last_seen_at < ?1
+                   AND NOT EXISTS (
+                       SELECT 1 FROM baseline_rules r WHERE r.process_key = processes.process_key
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM alerts a
+                       WHERE a.process_key = processes.process_key AND a.status = 'open'
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM destinations d WHERE d.process_key = processes.process_key
+                   )",
+                [&cutoff_str],
+            )?;
+            Ok(PurgeSummary {
+                events_deleted,
+                alerts_deleted,
+                destinations_deleted,
+                processes_deleted,
+            })
         })
     }
 
-    /// Securely wipes all connection events, alerts, and destinations (preserving baseline rules)
-    /// and reclaims free pages via WAL truncate + `VACUUM`.
-    pub fn purge_all_history(&self) -> StoreResult<PurgeSummary> {
-        let events_deleted = self.conn.execute("DELETE FROM connection_events", [])?;
-        let alerts_deleted = self.conn.execute("DELETE FROM alerts", [])?;
-        let destinations_deleted = self.conn.execute("DELETE FROM destinations", [])?;
+    /// Reclaims up to `max_pages` freed pages via `PRAGMA incremental_vacuum` and checkpoints the WAL
+    /// passively (`PRAGMA wal_checkpoint(PASSIVE)`). Must be invoked outside an active write savepoint.
+    pub fn incremental_reclaim(&self, max_pages: u32) -> StoreResult<()> {
+        self.conn.execute_batch(&format!(
+            "PRAGMA incremental_vacuum({max_pages}); PRAGMA wal_checkpoint(PASSIVE);"
+        ))?;
+        Ok(())
+    }
+
+    /// Securely purges historical connection events, stale destinations, resolved alerts
+    /// (`status != 'open'`, preserving unreviewed open alerts), and inactive unbaselined processes
+    /// older than `cutoff` atomically, then truncates the WAL and runs `VACUUM` with `secure_delete=ON`.
+    pub fn purge_older_than(&self, cutoff: DateTime<Utc>) -> StoreResult<PurgeSummary> {
+        let cutoff_str = cutoff.to_rfc3339();
+        let summary = self.with_savepoint(|store| -> StoreResult<PurgeSummary> {
+            let events_deleted = store.conn.execute(
+                "DELETE FROM connection_events WHERE observed_at < ?1",
+                [&cutoff_str],
+            )?;
+            let alerts_deleted = store.conn.execute(
+                "DELETE FROM alerts WHERE status != 'open' AND last_seen_at < ?1",
+                [&cutoff_str],
+            )?;
+            let destinations_deleted = store.conn.execute(
+                "DELETE FROM destinations WHERE last_seen_at < ?1",
+                [&cutoff_str],
+            )?;
+            let processes_deleted = store.conn.execute(
+                "DELETE FROM processes
+                 WHERE baselined = 0
+                   AND last_seen_at < ?1
+                   AND NOT EXISTS (
+                       SELECT 1 FROM baseline_rules r WHERE r.process_key = processes.process_key
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM alerts a
+                       WHERE a.process_key = processes.process_key AND a.status = 'open'
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM destinations d WHERE d.process_key = processes.process_key
+                   )",
+                [&cutoff_str],
+            )?;
+            Ok(PurgeSummary {
+                events_deleted,
+                alerts_deleted,
+                destinations_deleted,
+                processes_deleted,
+            })
+        })?;
         self.reclaim_deleted_pages()?;
-        Ok(PurgeSummary {
-            events_deleted,
-            alerts_deleted,
-            destinations_deleted,
-        })
+        Ok(summary)
+    }
+
+    /// Securely wipes all connection events, alerts, destinations, and unbaselined processes
+    /// (preserving baseline rules and baselined process hashes) atomically and reclaims free pages
+    /// via WAL truncate + `VACUUM`.
+    pub fn purge_all_history(&self) -> StoreResult<PurgeSummary> {
+        let summary = self.with_savepoint(|store| -> StoreResult<PurgeSummary> {
+            let events_deleted = store.conn.execute("DELETE FROM connection_events", [])?;
+            let alerts_deleted = store.conn.execute("DELETE FROM alerts", [])?;
+            let destinations_deleted = store.conn.execute("DELETE FROM destinations", [])?;
+            let processes_deleted = store.conn.execute(
+                "DELETE FROM processes
+                 WHERE baselined = 0
+                   AND NOT EXISTS (
+                       SELECT 1 FROM baseline_rules r WHERE r.process_key = processes.process_key
+                   )",
+                [],
+            )?;
+            Ok(PurgeSummary {
+                events_deleted,
+                alerts_deleted,
+                destinations_deleted,
+                processes_deleted,
+            })
+        })?;
+        self.reclaim_deleted_pages()?;
+        Ok(summary)
     }
 
     fn reclaim_deleted_pages(&self) -> StoreResult<()> {
@@ -1493,12 +1619,13 @@ impl Store {
     }
 }
 
-/// Counts of historical ledger rows removed by a secure purge operation.
+/// Counts of historical ledger rows removed by a secure purge or retention operation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PurgeSummary {
     pub events_deleted: usize,
     pub alerts_deleted: usize,
     pub destinations_deleted: usize,
+    pub processes_deleted: usize,
 }
 
 fn parse_ts(s: &str) -> StoreResult<DateTime<Utc>> {
@@ -1705,27 +1832,17 @@ fn map_alert_row(row: &Row<'_>) -> rusqlite::Result<StoreResult<Alert>> {
     })())
 }
 
-#[cfg(unix)]
 fn restrict_db_permissions(path: &Path) -> StoreResult<()> {
-    use std::os::unix::fs::PermissionsExt;
-
-    let owner_only = std::fs::Permissions::from_mode(0o600);
     if path.exists() {
-        std::fs::set_permissions(path, owner_only.clone())?;
+        crate::platform::restrict_path_owner_only(path, false)?;
     }
     for suffix in ["-wal", "-shm"] {
         let mut sidecar = path.as_os_str().to_os_string();
         sidecar.push(suffix);
         let sidecar_path = std::path::PathBuf::from(sidecar);
         if sidecar_path.exists() {
-            std::fs::set_permissions(&sidecar_path, owner_only.clone())?;
+            crate::platform::restrict_path_owner_only(&sidecar_path, false)?;
         }
     }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-#[allow(clippy::unnecessary_wraps)]
-fn restrict_db_permissions(_path: &Path) -> StoreResult<()> {
     Ok(())
 }

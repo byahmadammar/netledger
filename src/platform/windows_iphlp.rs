@@ -1,8 +1,9 @@
 //! Strictly read-only Windows IP Helper API (`iphlpapi.dll`) connection collector.
 //!
-//! Uses `GetExtendedTcpTable` with `TCP_TABLE_OWNER_PID_ALL` for IPv4 (`AF_INET`)
-//! and IPv6 (`AF_INET6`). Never calls any mutating networking API (such as `SetTcpEntry`)
-//! and requires neither a packet driver nor elevated administrator privileges.
+//! Uses `GetExtendedTcpTable` with `TCP_TABLE_OWNER_MODULE_ALL` for IPv4 (`AF_INET`)
+//! and IPv6 (`AF_INET6`) so each socket row exposes `liCreateTimestamp` for deterministic
+//! PID-reuse detection against `GetProcessTimes`. Never calls any mutating networking API
+//! (such as `SetTcpEntry`) and requires neither a packet driver nor elevated privileges.
 
 use crate::config::Config;
 use crate::model::{ConnectionState, Protocol, RawConnection};
@@ -11,15 +12,18 @@ use crate::platform::{
     PlatformError, PlatformResult,
 };
 use std::ffi::c_void;
-use std::mem::size_of;
+use std::mem::{offset_of, size_of};
 use std::net::{IpAddr, Ipv6Addr};
-use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
-use windows_sys::Win32::NetworkManagement::IpHelper::{
-    GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID,
-    MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, MIB_UDP6TABLE_OWNER_PID, MIB_UDPTABLE_OWNER_PID,
-    TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
+use windows_sys::Win32::Foundation::{
+    ERROR_ADDRESS_NOT_ASSOCIATED, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER,
+    ERROR_NOT_SUPPORTED, NO_ERROR,
 };
-use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+use windows_sys::Win32::NetworkManagement::IpHelper::{
+    GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_MODULE, MIB_TCP6TABLE_OWNER_MODULE,
+    MIB_TCPROW_OWNER_MODULE, MIB_TCPTABLE_OWNER_MODULE, MIB_UDP6TABLE_OWNER_PID,
+    MIB_UDPTABLE_OWNER_PID, TCP_TABLE_OWNER_MODULE_ALL, UDP_TABLE_OWNER_PID,
+};
+use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, WSAEAFNOSUPPORT};
 
 const MAX_BUFFER_RETRIES: usize = 6;
 
@@ -32,26 +36,24 @@ impl WindowsIpHelperCollector {
         Self
     }
 
-    /// Reads the complete IPv4 TCP table (`GetExtendedTcpTable` + `AF_INET`).
+    /// Reads the complete IPv4 TCP table (`GetExtendedTcpTable` + `AF_INET` + `TCP_TABLE_OWNER_MODULE_ALL`).
     pub fn read_tcp4_table() -> PlatformResult<Vec<RawConnection>> {
         let buf = fetch_extended_tcp_table(u32::from(AF_INET))?;
-        if buf.is_empty() {
-            return Ok(Vec::new());
-        }
-        let byte_len = buf.len() * size_of::<u32>();
-        if byte_len < size_of::<u32>() {
+        let byte_len = buf.len() * size_of::<u64>();
+        let header_bytes = offset_of!(MIB_TCPTABLE_OWNER_MODULE, table);
+        if byte_len < header_bytes {
             return Ok(Vec::new());
         }
 
-        // SAFETY: `buf` is 4-byte aligned (`Vec<u32>`) and has length >= `size_of::<u32>()`.
-        // We validate `num_entries` against `byte_len` before reading `MIB_TCPROW_OWNER_PID` rows.
+        // SAFETY: `buf` is 8-byte aligned (`Vec<u64>`, matching `align_of::<MIB_TCPTABLE_OWNER_MODULE>() == 8`)
+        // and `byte_len >= header_bytes`. We clamp `dwNumEntries` against `max_entries` before slicing.
         let rows = unsafe {
-            let table_ptr = buf.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>();
+            let table_ptr = buf.as_ptr().cast::<MIB_TCPTABLE_OWNER_MODULE>();
             let count = (*table_ptr).dwNumEntries as usize;
-            let header_bytes = size_of::<u32>();
-            let max_entries = (byte_len - header_bytes) / size_of::<MIB_TCPROW_OWNER_PID>();
+            let max_entries = (byte_len - header_bytes) / size_of::<MIB_TCPROW_OWNER_MODULE>();
             let safe_count = count.min(max_entries);
-            let first_row = std::ptr::addr_of!((*table_ptr).table).cast::<MIB_TCPROW_OWNER_PID>();
+            let first_row =
+                std::ptr::addr_of!((*table_ptr).table).cast::<MIB_TCPROW_OWNER_MODULE>();
             std::slice::from_raw_parts(first_row, safe_count)
         };
 
@@ -65,31 +67,30 @@ impl WindowsIpHelperCollector {
                 remote_ip: IpAddr::V4(parse_windows_ipv4(row.dwRemoteAddr)),
                 remote_port: parse_windows_port(row.dwRemotePort),
                 state: ConnectionState::from_windows_tcp_state(row.dwState),
+                socket_create_time: u64::try_from(row.liCreateTimestamp).ok().filter(|&t| t > 0),
             });
         }
         Ok(out)
     }
 
-    /// Reads the complete IPv6 TCP table (`GetExtendedTcpTable` + `AF_INET6`).
+    /// Reads the complete IPv6 TCP table (`GetExtendedTcpTable` + `AF_INET6` + `TCP_TABLE_OWNER_MODULE_ALL`).
     pub fn read_tcp6_table() -> PlatformResult<Vec<RawConnection>> {
         let buf = fetch_extended_tcp_table(u32::from(AF_INET6))?;
-        if buf.is_empty() {
-            return Ok(Vec::new());
-        }
-        let byte_len = buf.len() * size_of::<u32>();
-        if byte_len < size_of::<u32>() {
+        let byte_len = buf.len() * size_of::<u64>();
+        let header_bytes = offset_of!(MIB_TCP6TABLE_OWNER_MODULE, table);
+        if byte_len < header_bytes {
             return Ok(Vec::new());
         }
 
-        // SAFETY: `buf` is 4-byte aligned (`Vec<u32>`) and validated against `byte_len`
-        // before slicing `MIB_TCP6ROW_OWNER_PID`.
+        // SAFETY: `buf` is 8-byte aligned (`Vec<u64>`, matching `align_of::<MIB_TCP6TABLE_OWNER_MODULE>() == 8`)
+        // and `byte_len >= header_bytes`. We clamp `dwNumEntries` against `max_entries` before slicing.
         let rows = unsafe {
-            let table_ptr = buf.as_ptr().cast::<MIB_TCP6TABLE_OWNER_PID>();
+            let table_ptr = buf.as_ptr().cast::<MIB_TCP6TABLE_OWNER_MODULE>();
             let count = (*table_ptr).dwNumEntries as usize;
-            let header_bytes = size_of::<u32>();
-            let max_entries = (byte_len - header_bytes) / size_of::<MIB_TCP6ROW_OWNER_PID>();
+            let max_entries = (byte_len - header_bytes) / size_of::<MIB_TCP6ROW_OWNER_MODULE>();
             let safe_count = count.min(max_entries);
-            let first_row = std::ptr::addr_of!((*table_ptr).table).cast::<MIB_TCP6ROW_OWNER_PID>();
+            let first_row =
+                std::ptr::addr_of!((*table_ptr).table).cast::<MIB_TCP6ROW_OWNER_MODULE>();
             std::slice::from_raw_parts(first_row, safe_count)
         };
 
@@ -103,6 +104,7 @@ impl WindowsIpHelperCollector {
                 remote_ip: IpAddr::V6(Ipv6Addr::from(row.ucRemoteAddr)),
                 remote_port: parse_windows_port(row.dwRemotePort),
                 state: ConnectionState::from_windows_tcp_state(row.dwState),
+                socket_create_time: u64::try_from(row.liCreateTimestamp).ok().filter(|&t| t > 0),
             });
         }
         Ok(out)
@@ -115,7 +117,15 @@ impl WindowsIpHelperCollector {
     pub fn count_bound_udp_sockets() -> PlatformResult<usize> {
         let mut total = 0usize;
         for (af, is_v6) in [(u32::from(AF_INET), false), (u32::from(AF_INET6), true)] {
-            let buf = fetch_extended_udp_table(af)?;
+            let buf = match fetch_extended_udp_table(af) {
+                Ok(b) => b,
+                Err(PlatformError::OsApi { code, .. })
+                    if is_v6 && is_ipv6_unavailable_error(code) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             if buf.is_empty() {
                 continue;
             }
@@ -137,12 +147,21 @@ impl WindowsIpHelperCollector {
     }
 }
 
+const fn is_ipv6_unavailable_error(code: u32) -> bool {
+    code == ERROR_NOT_SUPPORTED
+        || code == ERROR_INVALID_PARAMETER
+        || code == ERROR_ADDRESS_NOT_ASSOCIATED
+        || code == WSAEAFNOSUPPORT as u32
+}
+
 impl ConnectionCollector for WindowsIpHelperCollector {
     fn collect_outbound(&mut self, config: &Config) -> PlatformResult<Vec<RawConnection>> {
         let mut all = Self::read_tcp4_table()?;
-        // IPv6 may be disabled on some Windows configurations; treat absence gracefully.
-        if let Ok(mut v6) = Self::read_tcp6_table() {
-            all.append(&mut v6);
+        match Self::read_tcp6_table() {
+            Ok(mut v6) => all.append(&mut v6),
+            // IPv6 stack may be disabled on stripped/hardened Windows hosts; propagate real failures.
+            Err(PlatformError::OsApi { code, .. }) if is_ipv6_unavailable_error(code) => {}
+            Err(err) => return Err(err),
         }
         Ok(filter_outbound_connections(all, config))
     }
@@ -152,7 +171,7 @@ impl ConnectionCollector for WindowsIpHelperCollector {
     }
 }
 
-fn fetch_extended_tcp_table(address_family: u32) -> PlatformResult<Vec<u32>> {
+fn fetch_extended_tcp_table(address_family: u32) -> PlatformResult<Vec<u64>> {
     let mut needed_bytes: u32 = 0;
 
     // Initial size probe.
@@ -163,7 +182,7 @@ fn fetch_extended_tcp_table(address_family: u32) -> PlatformResult<Vec<u32>> {
             &raw mut needed_bytes,
             0,
             address_family,
-            TCP_TABLE_OWNER_PID_ALL,
+            TCP_TABLE_OWNER_MODULE_ALL,
             0,
         )
     };
@@ -179,26 +198,26 @@ fn fetch_extended_tcp_table(address_family: u32) -> PlatformResult<Vec<u32>> {
     }
 
     for _ in 0..MAX_BUFFER_RETRIES {
-        // Allocate aligned u32 buffer with modest headroom to absorb concurrent socket churn.
-        let alloc_bytes = (needed_bytes as usize).saturating_add(4096);
-        let words = alloc_bytes.div_ceil(size_of::<u32>());
-        let mut buf = vec![0u32; words];
-        let mut buf_size = (buf.len() * size_of::<u32>()) as u32;
+        // Allocate 8-byte aligned `Vec<u64>` with headroom to absorb concurrent socket churn.
+        let alloc_bytes = (needed_bytes as usize).saturating_add(8192);
+        let words = alloc_bytes.div_ceil(size_of::<u64>());
+        let mut buf = vec![0u64; words];
+        let mut buf_size = (buf.len() * size_of::<u64>()) as u32;
 
-        // SAFETY: `buf` is valid writable memory of `buf_size` bytes.
+        // SAFETY: `buf` is valid 8-byte-aligned writable memory of `buf_size` bytes.
         let rc = unsafe {
             GetExtendedTcpTable(
                 buf.as_mut_ptr().cast::<c_void>(),
                 &raw mut buf_size,
                 0,
                 address_family,
-                TCP_TABLE_OWNER_PID_ALL,
+                TCP_TABLE_OWNER_MODULE_ALL,
                 0,
             )
         };
 
         if rc == NO_ERROR {
-            let used_words = (buf_size as usize).div_ceil(size_of::<u32>());
+            let used_words = (buf_size as usize).div_ceil(size_of::<u64>());
             buf.truncate(used_words.min(buf.len()));
             return Ok(buf);
         }

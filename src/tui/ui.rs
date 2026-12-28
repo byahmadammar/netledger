@@ -141,21 +141,39 @@ fn render_tabs_and_search(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
         .constraints([Constraint::Percentage(68), Constraint::Percentage(32)])
         .split(area);
 
+    let alerts_shown = app.filtered_alert_indices().len();
+    let alerts_count_label = if app.search_query.trim().is_empty()
+        && app.alerts.len() >= crate::tui::app::TUI_VIEW_ROW_CAP
+    {
+        format!("{alerts_shown}+")
+    } else {
+        alerts_shown.to_string()
+    };
+    let procs_shown = app.filtered_process_indices().len();
+    let procs_label = if app.search_query.trim().is_empty()
+        && (app.stats.total_processes as usize) > app.processes.len()
+    {
+        format!("{procs_shown}/{}", app.stats.total_processes)
+    } else {
+        procs_shown.to_string()
+    };
+    let rules_shown = app.filtered_baseline_indices().len();
+    let rules_label = if app.search_query.trim().is_empty()
+        && (app.stats.total_baseline_rules as usize) > app.baseline_rules.len()
+    {
+        format!("{rules_shown}/{}", app.stats.total_baseline_rules)
+    } else {
+        rules_shown.to_string()
+    };
+
     let titles = vec![
         Line::from(format!("[1] Live ({})", app.filtered_live_indices().len())),
         Line::from(format!(
-            "[2] Alerts ({} open / {})",
-            app.stats.open_alerts,
-            app.filtered_alert_indices().len()
+            "[2] Alerts ({} open / {alerts_count_label})",
+            app.stats.open_alerts
         )),
-        Line::from(format!(
-            "[3] Processes ({})",
-            app.filtered_process_indices().len()
-        )),
-        Line::from(format!(
-            "[4] Baseline ({})",
-            app.filtered_baseline_indices().len()
-        )),
+        Line::from(format!("[3] Processes ({procs_label})")),
+        Line::from(format!("[4] Baseline ({rules_label})")),
     ];
 
     let tabs = Tabs::new(titles)

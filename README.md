@@ -36,21 +36,21 @@ NetLedger v1 is built around a strict non-invasive guarantee:
 - **Zero kernel drivers:** No Npcap, WinPcap, WFP callouts, or NDIS filter drivers.
 - **Zero socket or firewall mutation:** Mutating APIs such as `SetTcpEntry` are never imported or invoked; NetLedger never blocks, resets, or alters live traffic.
 - **Zero elevation required:** Opens processes with `PROCESS_QUERY_LIMITED_INFORMATION` and falls back to read-only `CreateToolhelp32Snapshot` for protected/PPL system processes (marked cleanly as `AccessDenied`).
-- **Offline-safe signature verification:** `WinVerifyTrust` runs with `WTD_UI_NONE`, `WTD_REVOKE_NONE`, and `WTD_CACHE_ONLY_URL_RETRIEVAL` so NetLedger itself never triggers surprise OCSP/CRL outbound connections.
-- **Air-gap ready & DNS privacy:** Live reverse DNS calls OS `getnameinfo` (which sends outbound PTR queries to the system resolver for public IPs while skipping private/RFC1918/link-local IPs by default to prevent LAN LLMNR/mDNS leaks). Pass `--no-dns` for strict zero-outbound-packet operation.
-- **Data minimization & local retention:** SQLite runs with `PRAGMA secure_delete = ON` and owner-only permissions on Unix; configure event retention via `--retention-days <N>`, securely wipe history with `netledger purge --older-than-days <N>` or `netledger purge --all` (WAL truncate + `VACUUM`), and scrub usernames/local IPs/private endpoints when sharing reports via `netledger export --redact`.
+- **Offline-safe signature & revocation verification:** `WinVerifyTrust` runs with `WTD_UI_NONE`, `WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT`, and `WTD_CACHE_ONLY_URL_RETRIEVAL` so NetLedger checks local OS CRL/OCSP revocation caches without ever triggering surprise outbound connections.
+- **Air-gap ready, FCrDNS-hardened & DNS privacy:** Live DNS resolution performs Forward-Confirmed Reverse DNS (FCrDNS: `getnameinfo` PTR followed by forward `getaddrinfo` verification so spoofed PTR records never suppress baseline alerts, while skipping private/RFC1918/link-local IPs by default to prevent LAN LLMNR/mDNS leaks). Pass `--no-dns` for strict zero-outbound-packet operation.
+- **Data minimization & local retention:** SQLite runs with `PRAGMA secure_delete = ON`, `PRAGMA auto_vacuum = INCREMENTAL`, and owner-only permissions on both Unix (`0600`/`0700`) and Windows (Protected DACL); configure retention via `--retention-days <N>`, securely wipe history with `netledger purge --older-than-days <N>` (preserving unreviewed open alerts) or `netledger purge --all` (WAL truncate + `VACUUM`), and scrub usernames/local IPs/private endpoints when sharing reports via `netledger export --redact`.
 
 ### Key Features
 
 | Capability | Implementation Details |
 |---|---|
-| **Outbound Connection Tracking** | `GetExtendedTcpTable` (`TCP_TABLE_OWNER_PID_ALL`, `AF_INET` & `AF_INET6`) with listener-aware outbound filtering (excludes `LISTEN`, `SYN_RCVD`, loopback by default, and accepted inbound server connections while retaining `SYN_SENT` and client-initiated sessions). |
-| **Process & Binary Verification** | `QueryFullProcessImageNameW`, streaming SHA-256 hashing cached by `(path, size, mtime)`, embedded `WinVerifyTrust` + Windows Catalog fallback (`CryptCATAdmin*`), and publisher Common Name extraction via `CryptQueryObject` / `CertGetNameStringW`. |
-| **Baseline Learning Engine** | Starts in `Learning` mode (default 24h, configurable or manually lockable), learns per-process destination rules, then transitions to `Monitoring` mode. Supports `domain_or_ip_port` (default, resilient to CDN IP rotation while protecting shared multi-tenant cloud suffixes like `cloudfront.net` / `amazonaws.com`), `host_or_ip_port`, and `exact_ip_port`. |
+| **Outbound Connection Tracking** | `GetExtendedTcpTable` (`TCP_TABLE_OWNER_MODULE_ALL`, `AF_INET` & `AF_INET6`) with `GetProcessTimes` PID-reuse detection and dual-stack listener-aware outbound filtering (excludes `LISTEN`, `SYN_RCVD`, loopback/IPv4-mapped loopback by default, and accepted inbound server connections while retaining `SYN_SENT` and client-initiated sessions). |
+| **Process & Binary Verification** | `QueryFullProcessImageNameW`, streaming SHA-256 hashing cached by `(path, size, mtime)`, embedded `WinVerifyTrust` + multi-catalog Windows Catalog fallback (`CryptCATAdmin*`, SHA-256 → SHA-1), and TOCTOU-free publisher Common Name extraction via `WTHelperProvDataFromStateData` / `CertGetNameStringW`. |
+| **Baseline Learning Engine** | Starts in `Learning` mode (default 24h, configurable or manually lockable), learns FCrDNS-verified per-process destination rules, then transitions to `Monitoring` mode. Supports `domain_or_ip_port` (default, resilient to CDN IP rotation with a cloud/tunnel/DDNS deny-collapse list protecting `amazonaws.com`, `googleusercontent.com`, `1e100.net`, `run.app`, etc.), `host_or_ip_port`, and `exact_ip_port`. |
 | **Structured Anomaly Alerts** | Deduplicated alerts with cooldown windows for: `NewDestination`, `NewPort`, `NewProcess`, `UnsignedBinary`, `InvalidSignature` (tampered/revoked/untrusted), and `BinaryChanged` (SHA-256 drift or signature degradation on a baselined executable). |
-| **Local-First SQLite Ledger** | Embedded SQLite (`rusqlite` bundled, WAL mode, indexed queries, schema migrations, configurable event retention pruning). Default path: `%LOCALAPPDATA%\NetLedger\netledger.db`. |
-| **Interactive `ratatui` TUI** | High-contrast security console with 4 views (**Live**, **Alerts**, **Processes**, **Baseline**), real-time `/` filtering, `Enter` full metadata inspector, one-key alert triage (`t` trust into baseline, `a` acknowledge, `d` dismiss), `L` lock/learn toggle, and `e`/`E` instant CSV/JSON export. |
-| **CSV / JSON / NDJSON Export** | Export `connections`, `destinations`, `alerts`, `baseline`, or `processes` to file or stdout with process, remote, port, signature, time-range, open-only, and limit filters. |
+| **Local-First SQLite Ledger** | Embedded SQLite (`rusqlite` bundled, WAL mode, indexed queries, schema migrations, configurable automatic retention pruning & incremental vacuum). Default path: `%LOCALAPPDATA%\NetLedger\netledger.db`. |
+| **Interactive `ratatui` TUI** | Non-blocking multi-threaded console with 4 views (**Live**, **Alerts**, **Processes**, **Baseline**), real-time `/` filtering, `Enter` full metadata inspector, one-key alert triage (`t` trust into baseline, `a` acknowledge, `d` dismiss), `L` lock/learn toggle, and `e`/`E` instant CSV/JSON export. |
+| **CSV / JSON / NDJSON Export** | Export `connections`, `destinations`, `alerts`, `baseline`, or `processes` (with automatic CSV formula-injection neutralization) to file or stdout with process, remote, port, signature, time-range, open-only, and limit filters. |
 | **Cross-Platform Demo Mode** | Built-in `--demo` Windows workstation telemetry simulator (plus a read-only Linux `/proc/net/tcp` fallback for development) so you can explore the TUI and alert workflows anywhere. |
 
 ### Architecture
@@ -58,10 +58,10 @@ NetLedger v1 is built around a strict non-invasive guarantee:
 ```text
 +-----------------------------------------------------------------------------+
 |  Windows Read-Only Collection Layer (Zero Drivers, Zero Socket Mutation)    |
-|  - GetExtendedTcpTable (TCPv4 / TCPv6, listener-aware outbound filter)      |
-|  - OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION) + ToolHelp fallback       |
-|  - WinVerifyTrust + CryptCATAdmin* + CryptQueryObject + cached SHA-256      |
-|  - Local TTL-cached Reverse DNS (getnameinfo, optional --no-dns)            |
+|  - GetExtendedTcpTable (TCPv4 / TCPv6, PID-reuse & dual-stack filter)       |
+|  - OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION) + GetProcessTimes         |
+|  - WinVerifyTrust + CryptCATAdmin* + WTHelper* + LRU-cached SHA-256         |
+|  - Local TTL-cached FCrDNS (getnameinfo + forward confirm, or --no-dns)     |
 +-------------------------------------+---------------------------------------+
                                       |
                                       v
@@ -214,20 +214,20 @@ Planned for future versions: optional opt-in Windows ETW (`Microsoft-Windows-Ker
 - **بدون أي تعريفات نواة:** لا يعتمد على Npcap أو WinPcap أو WFP Callouts أو أي محرك التقاط حزم.
 - **لا تعديل على الشبكة أو الجدار الناري:** لا يتم استدعاء أي واجهة قادرة على إنهاء الاتصالات (مثل `SetTcpEntry`)، والأداة تراقب فقط دون حظر أو تعديل حركة المرور.
 - **لا يتطلب صلاحيات المسؤول (Administrator):** يستخدم أقل صلاحية قراءة (`PROCESS_QUERY_LIMITED_INFORMATION`) مع بديل للقراءة فقط عبر `CreateToolhelp32Snapshot` لعرض أسماء العمليات المحمية بأمان وتصنيف توقيعها كـ `AccessDenied`.
-- **تحقق آمن دون اتصال خارجي إضافي:** يعمل `WinVerifyTrust` مع أعلام `WTD_UI_NONE` و `WTD_REVOKE_NONE` و `WTD_CACHE_ONLY_URL_RETRIEVAL` حتى لا تتسبب الأداة نفسها في طلبات OCSP/CRL صادرة غير متوقعة.
-- **دعم العمل المعزول وخصوصية DNS:** يرسل DNS العكسي عبر `getnameinfo` استعلامات PTR إلى خادم DNS الخاص بالنظام للعناوين العامة فقط (مع تخطّي عناوين الشبكة الخاصة/المحلية افتراضيًا لمنع بث LLMNR/mDNS)، ويمكن تعطيله تمامًا عبر الخيار `--no-dns` لضمان صفر حزم صادرة. كما يدعم `netledger purge` لحذف السجل بأمان و `netledger export --redact` لتنقيح التقارير قبل مشاركتها.
+- **تحقق آمن من التوقيع والإبطال دون اتصال خارجي:** يعمل `WinVerifyTrust` مع أعلام `WTD_UI_NONE` و `WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT` و `WTD_CACHE_ONLY_URL_RETRIEVAL` للاستفادة من ذاكرة الإبطال المحلية (CRL/OCSP) دون إطلاق أي طلبات شبكة صادرة غير متوقعة.
+- **دعم العمل المعزول وتحصين `FCrDNS` وخصوصية DNS:** يجري التحليل العكسي عبر `getnameinfo` متبوعًا بتأكيد أمامي (`FCrDNS` عبر `getaddrinfo`) لمنع تزوير سجلات PTR من تجاوز تنبيهات خط الأساس (مع تخطّي عناوين الشبكة الخاصة/المحلية افتراضيًا لمنع بث LLMNR/mDNS)، ويمكن تعطيله تمامًا عبر الخيار `--no-dns` لضمان صفر حزم صادرة. كما تعمل قاعدة SQLite مع `PRAGMA auto_vacuum = INCREMENTAL` وصلاحيات محصورة بالمستخدم على Unix و Windows (Protected DACL)، ويدعم `netledger purge` حذف السجل بأمان مع الحفاظ على التنبيهات المفتوحة غير المراجعة، و `netledger export --redact` لتنقيح التقارير قبل مشاركتها.
 
 ### المزايا الرئيسية
 
 | الميزة | التفاصيل التقنية |
 |---|---|
-| **رصد الاتصالات الصادرة لكل عملية** | قراءة جداول TCPv4 و TCPv6 عبر `GetExtendedTcpTable` مع فرز دقيق يستبعد منافذ الاستماع (`LISTEN`) والاتصالات الواردة المقبولة و `SYN_RCVD`، ويركز على الاتصالات الصادرة الفعلية. |
-| **التحقق من التوقيع الرقمي وبصمة الملف** | استخراج مسار الملف التنفيذي عبر `QueryFullProcessImageNameW`، وحساب بصمة `SHA-256` مع التخزين المؤقت حسب حجم الملف ووقت تعديله، والتحقق عبر `WinVerifyTrust` وكتالوجات ويندوز (`CryptCATAdmin*`)، واستخراج اسم الناشر (Signer CN). |
-| **تعلّم خط الأساس التلقائي (Baseline Learning)** | تبدأ الأداة بوضع **التعلّم (`Learning`)** لمدة قابلة للتخصيص (افتراضيًا 24 ساعة أو قفل يدوي فوري)، ثم تنتقل إلى وضع **المراقبة (`Monitoring`)** مع نطاق مطابقة ذكي للنطاقات يحمي من تغيّر عناوين IP لشبكات CDN دون التعميم الخطر على نطاقات الاستضافة المشتركة مثل `cloudfront.net` و `amazonaws.com`. |
+| **رصد الاتصالات الصادرة لكل عملية** | قراءة جداول TCPv4 و TCPv6 عبر `GetExtendedTcpTable` (`TCP_TABLE_OWNER_MODULE_ALL`) مع رصد إعادة استخدام PID عبر `GetProcessTimes` وفرز دقيق مزدوج المكدس يستبعد منافذ الاستماع (`LISTEN`) والاتصالات الواردة المقبولة و `SYN_RCVD`، ويركز على الاتصالات الصادرة الفعلية. |
+| **التحقق من التوقيع الرقمي وبصمة الملف** | استخراج مسار الملف التنفيذي عبر `QueryFullProcessImageNameW`، وحساب بصمة `SHA-256` مع التخزين المؤقت LRU حسب حجم الملف ووقت تعديله، والتحقق عبر `WinVerifyTrust` وجميع كتالوجات ويندوز المطابقة (`CryptCATAdmin*`)، واستخراج اسم الناشر (Signer CN) مباشرة من حالة WinTrust عبر `WTHelperProvDataFromStateData`. |
+| **تعلّم خط الأساس التلقائي (Baseline Learning)** | تبدأ الأداة بوضع **التعلّم (`Learning`)** لمدة قابلة للتخصيص (افتراضيًا 24 ساعة أو قفل يدوي فوري)، ثم تنتقل إلى وضع **المراقبة (`Monitoring`)** مع نطاق مطابقة ذكي للنطاقات المؤكَّدة بـ `FCrDNS` يحمي من تغيّر عناوين IP لشبكات CDN مع منع التعميم الخطر على نطاقات الاستضافة المشتركة والأنفاق مثل `amazonaws.com` و `googleusercontent.com` و `1e100.net` و `run.app`. |
 | **نظام تنبيهات منظم بدون إزعاج مكرر** | يولّد تنبيهات مجمّعة (مع فترة تهدئة Cooldown) لحالات: وجهة جديدة (`NewDestination`)، منفذ جديد (`NewPort`)، عملية جديدة (`NewProcess`)، ملف غير موقّع (`UnsignedBinary`)، توقيع تالف أو غير موثوق (`InvalidSignature`)، وتغيّر بصمة أو تراجع توقيع ملف موثوق سابقًا (`BinaryChanged`). |
-| **سجل محلي سريع بقاعدة SQLite WAL** | قاعدة بيانات محلية مدمجة في `%LOCALAPPDATA%\NetLedger\netledger.db` بنمط `WAL` وفهارس سريعة وترحيل تلقائي للمخطط وتنظيف دوري للأحداث القديمة. |
-| **واجهة طرفية تفاعلية (`ratatui` TUI)** | أربعة تبويبات (**الاتصالات الحية Live**، **التنبيهات Alerts**، **العمليات والتوقيعات Processes**، **قواعد خط الأساس Baseline**) مع تصفية فورية (`/`)، ونافذة فحص تفصيلي (`Enter`)، واعتماد أو إقرار التنبيهات بضغطة زر (`t` / `a` / `d`)، وتصدير سريع (`e` / `E`). |
-| **التصدير إلى CSV و JSON و NDJSON** | تصدير أي جدول (`connections`، `destinations`، `alerts`، `baseline`، `processes`) مع فلاتر حسب العملية، العنوان البعيد، المنفذ، حالة التوقيع، النطاق الزمني، أو التنبيهات المفتوحة فقط. |
+| **سجل محلي سريع بقاعدة SQLite WAL** | قاعدة بيانات محلية مدمجة في `%LOCALAPPDATA%\NetLedger\netledger.db` بنمط `WAL` و `auto_vacuum = INCREMENTAL` وفهارس سريعة وترحيل تلقائي للمخطط وتنظيف دوري للأحداث القديمة. |
+| **واجهة طرفية تفاعلية (`ratatui` TUI)** | واجهة غير محجوبة متعددة الخيوط بأربعة تبويبات (**الاتصالات الحية Live**، **التنبيهات Alerts**، **العمليات والتوقيعات Processes**، **قواعد خط الأساس Baseline**) مع تصفية فورية (`/`)، ونافذة فحص تفصيلي (`Enter`)، واعتماد أو إقرار التنبيهات بضغطة زر (`t` / `a` / `d`)، وتصدير سريع (`e` / `E`). |
+| **التصدير إلى CSV و JSON و NDJSON** | تصدير أي جدول (`connections`، `destinations`، `alerts`، `baseline`، `processes`) مع تحييد تلقائي لحقن معادلات CSV وفلاتر حسب العملية، العنوان البعيد، المنفذ، حالة التوقيع، النطاق الزمني، أو التنبيهات المفتوحة فقط. |
 | **وضع المحاكاة (`--demo`)** | بيئة محاكاة واقعية لمحطة عمل Windows تتيح تجربة التعلّم والتنبيهات والواجهة الطرفية والتصدير فورًا على أي نظام تشغيل. |
 
 ### البناء والتشغيل على نظام Windows

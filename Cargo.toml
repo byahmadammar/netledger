@@ -6,6 +6,7 @@ rust-version = "1.89"
 description = "Local-first Windows outbound connection logger using IP Helper APIs, SQLite, Authenticode verification, baseline learning, and ratatui TUI"
 license = "MIT"
 readme = "README.md"
+repository = "https://github.com/byahmadammar/netledger"
 keywords = ["windows", "network", "security", "sqlite", "tui"]
 categories = ["command-line-utilities", "network-programming"]
 
@@ -31,8 +32,11 @@ windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
     "Win32_Security_Cryptography_Catalog",
+    "Win32_Security_Cryptography_Sip",
     "Win32_Security_WinTrust",
     "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_ToolHelp",

@@ -3,14 +3,15 @@ use chrono::{DateTime, Utc};
 use clap::{Args, Parser, Subcommand};
 use netledger::baseline::{lock_baseline, start_learning, trust_manual_destination};
 use netledger::config::Config;
-use netledger::dns::{CachedDnsResolver, StaticDnsBackend};
+use netledger::dns::{is_verified_dns_hostname, CachedDnsResolver, StaticDnsBackend};
 use netledger::engine::Engine;
 use netledger::export::{
     export_to_path_with_options, export_to_writer_with_options, ExportDataset, ExportFormat,
     ExportOptions,
 };
 use netledger::model::{
-    canonical_process_key, AlertStatus, BaselineScope, Protocol, QueryFilter, SignatureStatus,
+    canonical_process_key, extract_process_basename, AlertStatus, BaselineScope, Protocol,
+    QueryFilter, SignatureStatus,
 };
 use netledger::platform::sim::{DemoCollector, DemoProcessInspector};
 use netledger::platform::{default_platform_providers, ConnectionCollector, ProcessInspector};
@@ -104,7 +105,7 @@ enum Command {
 
 #[derive(Debug, Args)]
 struct PurgeArgs {
-    /// Purge records older than this many days.
+    /// Purge records older than this many days (preserves open unreviewed alerts).
     #[arg(long, conflicts_with = "all")]
     older_than_days: Option<u32>,
 
@@ -204,8 +205,8 @@ enum BaselineCommand {
         /// Optional remote port (omit for any port on this remote host).
         #[arg(long)]
         port: Option<u16>,
-        /// Protocol (`tcp4` or `tcp6`).
-        #[arg(long, default_value = "tcp4")]
+        /// Protocol (`tcp4`, `tcp6`, or `any` to trust both IPv4 and IPv6).
+        #[arg(long, default_value = "any")]
         protocol: String,
         /// Optional note explaining why this rule was added.
         #[arg(long)]
@@ -298,7 +299,7 @@ fn main() -> Result<()> {
         }
         Command::Alerts { action } => {
             let store = Store::open(&config.db_path, config.learning_duration)?;
-            run_alerts_cmd(&store, action)?;
+            run_alerts_cmd(&store, action, config.baseline_scope)?;
         }
     }
 
@@ -448,8 +449,11 @@ fn run_purge(store: &Store, args: &PurgeArgs) -> Result<()> {
         bail!("specify either `--older-than-days <N>` or `--all`");
     };
     println!(
-        "Purged {} event(s), {} alert(s), and {} destination(s) (WAL truncated & VACUUM complete).",
-        summary.events_deleted, summary.alerts_deleted, summary.destinations_deleted
+        "Purged {} event(s), {} alert(s), {} destination(s), and {} stale process(es) (WAL truncated & VACUUM complete).",
+        summary.events_deleted,
+        summary.alerts_deleted,
+        summary.destinations_deleted,
+        summary.processes_deleted
     );
     Ok(())
 }
@@ -505,6 +509,33 @@ fn run_export(store: &Store, args: &ExportArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn resolve_trust_protocols(protocol_arg: &str, parsed_ip: Option<IpAddr>) -> Result<Vec<Protocol>> {
+    let norm = protocol_arg.trim().to_ascii_lowercase();
+    if matches!(norm.as_str(), "any" | "all") {
+        let protos = match parsed_ip {
+            Some(IpAddr::V4(_)) => vec![Protocol::Tcp4],
+            Some(IpAddr::V6(v6)) if v6.to_ipv4_mapped().is_some() => {
+                vec![Protocol::Tcp4, Protocol::Tcp6]
+            }
+            Some(IpAddr::V6(_)) => vec![Protocol::Tcp6],
+            None => vec![Protocol::Tcp4, Protocol::Tcp6],
+        };
+        return Ok(protos);
+    }
+    let proto = Protocol::from_str(&norm).map_err(|e| anyhow::anyhow!(e))?;
+    Ok(vec![proto])
+}
+
+fn canonical_rule_ip_for_protocol(ip: IpAddr, proto: Protocol) -> String {
+    match (proto, ip) {
+        (Protocol::Tcp4, IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.to_string(),
+            None => IpAddr::V6(v6).to_string(),
+        },
+        (_, other) => other.to_string(),
+    }
 }
 
 fn run_baseline_cmd(store: &mut Store, action: BaselineCommand) -> Result<()> {
@@ -574,34 +605,57 @@ fn run_baseline_cmd(store: &mut Store, action: BaselineCommand) -> Result<()> {
             protocol,
             notes,
         } => {
-            let proto = Protocol::from_str(&protocol).map_err(|e| anyhow::anyhow!(e))?;
-            let is_path = process.contains('\\') || process.contains('/');
+            let parsed_ip = remote.trim().parse::<IpAddr>().ok();
+            let protocols = resolve_trust_protocols(&protocol, parsed_ip)?;
+            let is_path = process.contains(['\\', '/']);
             let (exe_opt, proc_name) = if is_path {
-                let name = std::path::Path::new(&process)
-                    .file_name()
-                    .map_or_else(|| process.clone(), |n| n.to_string_lossy().into_owned());
-                (Some(process.as_str()), name)
+                (
+                    Some(process.as_str()),
+                    extract_process_basename(&process).to_string(),
+                )
             } else {
-                (None, process.clone())
+                (None, process.trim().to_string())
             };
             let proc_key = canonical_process_key(exe_opt, &proc_name);
-            let (remote_ip, remote_domain) = if remote.parse::<IpAddr>().is_ok() {
-                (Some(remote.clone()), None)
+            let remote_domain = if parsed_ip.is_some() {
+                None
             } else {
-                (None, Some(remote.trim().to_ascii_lowercase()))
+                let dom = remote.trim().trim_end_matches('.').to_ascii_lowercase();
+                if !is_verified_dns_hostname(&dom) {
+                    bail!("invalid remote hostname or IP `{remote}`");
+                }
+                Some(dom)
             };
-            let id = trust_manual_destination(
-                store,
-                proc_key,
-                proc_name,
-                proto,
-                remote_ip,
-                remote_domain,
-                port,
-                notes,
-                Utc::now(),
-            )?;
-            println!("Added trusted baseline rule #{id}.");
+
+            let now = Utc::now();
+            let ids: Vec<i64> =
+                store.with_savepoint(|s| -> Result<Vec<i64>, netledger::store::StoreError> {
+                    let mut added = Vec::with_capacity(protocols.len());
+                    for proto in protocols {
+                        let remote_ip =
+                            parsed_ip.map(|ip| canonical_rule_ip_for_protocol(ip, proto));
+                        let id = trust_manual_destination(
+                            s,
+                            proc_key.clone(),
+                            proc_name.clone(),
+                            proto,
+                            remote_ip,
+                            remote_domain.clone(),
+                            port,
+                            notes.clone(),
+                            now,
+                        )?;
+                        added.push(id);
+                    }
+                    Ok(added)
+                })?;
+
+            if ids.len() == 1 {
+                println!("Added trusted baseline rule #{}.", ids[0]);
+            } else {
+                let formatted: Vec<String> = ids.iter().map(|id| format!("#{id}")).collect();
+                println!("Added trusted baseline rules {}.", formatted.join(", "));
+            }
         }
         BaselineCommand::Remove { id } => {
             if store.remove_baseline_rule(id)? {
@@ -621,7 +675,7 @@ fn run_baseline_cmd(store: &mut Store, action: BaselineCommand) -> Result<()> {
     Ok(())
 }
 
-fn run_alerts_cmd(store: &Store, action: AlertsCommand) -> Result<()> {
+fn run_alerts_cmd(store: &Store, action: AlertsCommand, scope: BaselineScope) -> Result<()> {
     match action {
         AlertsCommand::List {
             all,
@@ -667,7 +721,7 @@ fn run_alerts_cmd(store: &Store, action: AlertsCommand) -> Result<()> {
             }
         }
         AlertsCommand::Trust { id } => {
-            if let Some(rule_id) = store.promote_alert_to_baseline(id, Utc::now())? {
+            if let Some(rule_id) = store.promote_alert_to_baseline(id, scope, Utc::now())? {
                 println!("Alert #{id} trusted — promoted to baseline rule #{rule_id}.");
             } else {
                 bail!("Alert #{id} not found");

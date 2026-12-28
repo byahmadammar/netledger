@@ -3,21 +3,49 @@
 //! Uses only OS-native `getnameinfo` (`ws2_32` on Windows, `libc` on Unix) and can be
 //! completely disabled (`--no-dns`) for zero-network air-gapped operation.
 
+use crate::config::{canonical_ip, is_private_or_local_ip, is_unspecified_ip};
 use crate::model::extract_registrable_domain;
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, ToSocketAddrs};
 use std::time::{Duration, Instant};
+
+/// Tag appended to display-only PTR hostnames that failed Forward-Confirmed Reverse DNS (`FCrDNS`).
+pub const UNVERIFIED_PTR_SUFFIX: &str = " (unverified ptr)";
+
+/// Returns `true` if `hostname` is a clean, `FCrDNS`-verified DNS hostname eligible for baseline
+/// rule learning or domain/hostname matching (rejecting empty strings, IP literals, whitespace,
+/// and `(unverified ptr)` display strings).
+pub fn is_verified_dns_hostname(hostname: &str) -> bool {
+    let trimmed = hostname.trim().trim_end_matches('.');
+    !trimmed.is_empty()
+        && !trimmed.ends_with(UNVERIFIED_PTR_SUFFIX)
+        && !trimmed.contains(char::is_whitespace)
+        && trimmed.parse::<IpAddr>().is_err()
+}
 
 /// Resolved hostname and derived registrable domain for a remote IP address.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ResolvedHost {
+    /// Display hostname: exact `FCrDNS`-verified hostname when forward lookup confirmed `ip`,
+    /// or `"{ptr} (unverified ptr)"` when forward confirmation failed.
     pub hostname: Option<String>,
+    /// Registrable domain derived ONLY when `fcrdns_verified` is `true`.
     pub domain: Option<String>,
+    /// `true` iff forward DNS resolution (`A`/`AAAA`) of the PTR hostname included `ip`.
+    pub fcrdns_verified: bool,
 }
 
-/// Pluggable reverse-DNS backend so tests and demo mode run deterministically offline.
+/// Pluggable reverse + forward DNS backend so tests and demo mode run deterministically offline.
 pub trait ReverseDnsBackend: Send + Sync + std::fmt::Debug {
+    /// Performs a reverse-DNS (`PTR`) lookup for `ip`.
     fn lookup_ptr(&self, ip: IpAddr) -> Option<String>;
+
+    /// Performs a forward-DNS (`A`/`AAAA`) lookup for `hostname` to confirm `FCrDNS` ownership.
+    ///
+    /// Defaults to an empty set (fail-closed: treats PTR as unverified unless confirmed).
+    fn lookup_forward(&self, _hostname: &str) -> Vec<IpAddr> {
+        Vec::new()
+    }
 }
 
 /// No-op reverse DNS backend used when `--no-dns` is enabled.
@@ -30,15 +58,55 @@ impl ReverseDnsBackend for DisabledDnsBackend {
     }
 }
 
-/// Deterministic map-backed reverse DNS backend for unit tests and `--demo` mode.
+/// Deterministic map-backed DNS backend for unit tests and `--demo` mode.
 #[derive(Debug, Default)]
 pub struct StaticDnsBackend {
     records: HashMap<IpAddr, String>,
+    forward: HashMap<String, Vec<IpAddr>>,
 }
 
 impl StaticDnsBackend {
+    /// Constructs a symmetric static DNS backend where each `ip -> hostname` entry also
+    /// forward-resolves `hostname -> ip` unless overridden via [`Self::set_forward`].
     pub fn new(records: HashMap<IpAddr, String>) -> Self {
-        Self { records }
+        let mut forward: HashMap<String, Vec<IpAddr>> = HashMap::new();
+        for (&ip, host) in &records {
+            let norm = host.trim().trim_end_matches('.').to_ascii_lowercase();
+            if !norm.is_empty() {
+                let list = forward.entry(norm).or_default();
+                if !list.contains(&ip) {
+                    list.push(ip);
+                }
+            }
+        }
+        // Keep forward lists deterministic regardless of HashMap iteration order.
+        for ips in forward.values_mut() {
+            ips.sort_by_key(ToString::to_string);
+        }
+        Self { records, forward }
+    }
+
+    /// Constructs a static DNS backend with explicit, independent PTR and forward `A`/`AAAA` maps
+    /// (ideal for testing spoofed PTR records and dangling NXDOMAIN PTRs).
+    pub fn with_forward_records(
+        records: HashMap<IpAddr, String>,
+        forward_records: HashMap<String, Vec<IpAddr>>,
+    ) -> Self {
+        let forward = forward_records
+            .into_iter()
+            .map(|(k, v)| (k.trim().trim_end_matches('.').to_ascii_lowercase(), v))
+            .collect();
+        Self { records, forward }
+    }
+
+    /// Overrides the forward `A`/`AAAA` address set for `hostname` (pass `Vec::new()` for NXDOMAIN).
+    pub fn set_forward(&mut self, hostname: impl AsRef<str>, ips: Vec<IpAddr>) {
+        let norm = hostname
+            .as_ref()
+            .trim()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        self.forward.insert(norm, ips);
     }
 
     /// Pre-populated realistic hostnames matching `DemoCollector`.
@@ -57,7 +125,7 @@ impl StaticDnsBackend {
                 records.insert(parsed, host.to_string());
             }
         }
-        Self { records }
+        Self::new(records)
     }
 }
 
@@ -65,9 +133,15 @@ impl ReverseDnsBackend for StaticDnsBackend {
     fn lookup_ptr(&self, ip: IpAddr) -> Option<String> {
         self.records.get(&ip).cloned()
     }
+
+    fn lookup_forward(&self, hostname: &str) -> Vec<IpAddr> {
+        let norm = hostname.trim().trim_end_matches('.').to_ascii_lowercase();
+        self.forward.get(&norm).cloned().unwrap_or_default()
+    }
 }
 
-/// Native OS reverse-DNS backend backed by `getnameinfo(..., NI_NAMEREQD)`.
+/// Native OS DNS backend backed by `getnameinfo(..., NI_NAMEREQD)` + forward `getaddrinfo`
+/// (`ToSocketAddrs`) for Forward-Confirmed Reverse DNS (`FCrDNS`).
 ///
 /// By default, private/RFC1918/link-local/loopback addresses are skipped to prevent
 /// leaking internal IPs to upstream resolvers or emitting LAN LLMNR/mDNS broadcasts.
@@ -90,10 +164,24 @@ impl SystemDnsBackend {
 
 impl ReverseDnsBackend for SystemDnsBackend {
     fn lookup_ptr(&self, ip: IpAddr) -> Option<String> {
-        if !self.allow_private_ptr && crate::config::is_private_or_local_ip(ip) {
+        if !self.allow_private_ptr && is_private_or_local_ip(ip) {
             return None;
         }
         os_reverse_lookup(ip)
+    }
+
+    fn lookup_forward(&self, hostname: &str) -> Vec<IpAddr> {
+        let cleaned = hostname.trim().trim_end_matches('.');
+        if cleaned.is_empty()
+            || cleaned.contains(char::is_whitespace)
+            || cleaned.parse::<IpAddr>().is_ok()
+        {
+            return Vec::new();
+        }
+        (cleaned, 0u16)
+            .to_socket_addrs()
+            .map(|addrs| addrs.map(|sa| sa.ip()).collect())
+            .unwrap_or_default()
     }
 }
 
@@ -104,7 +192,7 @@ struct CacheEntry {
     last_used: u64,
 }
 
-/// Local TTL-cached reverse DNS resolver wrapping any `ReverseDnsBackend`.
+/// Local TTL-cached `FCrDNS` resolver wrapping any `ReverseDnsBackend`.
 #[derive(Debug)]
 pub struct CachedDnsResolver {
     backend: Box<dyn ReverseDnsBackend>,
@@ -149,9 +237,13 @@ impl CachedDnsResolver {
         Self::new(backend, enabled, positive_ttl, negative_ttl, capacity)
     }
 
-    /// Resolves `ip` to a hostname and registrable domain using the local TTL cache.
+    /// Resolves `ip` via PTR + Forward-Confirmed Reverse DNS (`FCrDNS`) using the local TTL cache.
+    ///
+    /// Only `FCrDNS`-confirmed hostnames derive a baseline-eligible `domain` and clean `hostname`;
+    /// unconfirmed PTR records are tagged with [`UNVERIFIED_PTR_SUFFIX`] for display only and
+    /// excluded from domain/hostname baseline suppression.
     pub fn resolve(&mut self, ip: IpAddr) -> ResolvedHost {
-        if !self.enabled || ip.is_unspecified() {
+        if !self.enabled || is_unspecified_ip(ip) {
             return ResolvedHost::default();
         }
         let now = Instant::now();
@@ -163,21 +255,50 @@ impl CachedDnsResolver {
             }
         }
 
-        let hostname = self
+        let raw_ptr = self
             .backend
             .lookup_ptr(ip)
             .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
-            .filter(|h| !h.is_empty() && h.parse::<IpAddr>().is_err());
+            .filter(|h| {
+                !h.is_empty()
+                    && !h.contains(char::is_whitespace)
+                    && !h.ends_with(UNVERIFIED_PTR_SUFFIX)
+                    && h.parse::<IpAddr>().is_err()
+            });
 
-        let domain = hostname.as_deref().and_then(extract_registrable_domain);
+        let target_ip = canonical_ip(ip);
+        let (hostname, domain, fcrdns_verified) = match raw_ptr {
+            Some(ptr_host) => {
+                let confirmed = self
+                    .backend
+                    .lookup_forward(&ptr_host)
+                    .into_iter()
+                    .any(|fwd| canonical_ip(fwd) == target_ip);
+                if confirmed {
+                    let dom = extract_registrable_domain(&ptr_host);
+                    (Some(ptr_host), dom, true)
+                } else {
+                    (
+                        Some(format!("{ptr_host}{UNVERIFIED_PTR_SUFFIX}")),
+                        None,
+                        false,
+                    )
+                }
+            }
+            None => (None, None, false),
+        };
 
-        let ttl = if hostname.is_some() {
+        let ttl = if fcrdns_verified {
             self.positive_ttl
         } else {
             self.negative_ttl
         };
 
-        let resolved = ResolvedHost { hostname, domain };
+        let resolved = ResolvedHost {
+            hostname,
+            domain,
+            fcrdns_verified,
+        };
         self.evict_if_full(now);
         self.access_seq = self.access_seq.wrapping_add(1);
         self.cache.insert(
@@ -377,6 +498,10 @@ mod tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.inner.lookup_ptr(ip)
         }
+
+        fn lookup_forward(&self, hostname: &str) -> Vec<IpAddr> {
+            self.inner.lookup_forward(hostname)
+        }
     }
 
     #[test]
@@ -397,6 +522,7 @@ mod tests {
         let gh: IpAddr = "140.82.121.4".parse().unwrap();
         let r1 = resolver.resolve(gh);
         let r2 = resolver.resolve(gh);
+        assert!(r1.fcrdns_verified);
         assert_eq!(
             r1.hostname.as_deref(),
             Some("lb-140-82-121-4-fra.github.com")
@@ -408,9 +534,64 @@ mod tests {
         let unknown: IpAddr = "198.18.0.1".parse().unwrap();
         let u1 = resolver.resolve(unknown);
         let u2 = resolver.resolve(unknown);
+        assert!(!u1.fcrdns_verified);
         assert_eq!(u1.hostname, None);
         assert_eq!(u1, u2);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn fcrdns_rejects_spoofed_and_dangling_ptr_records() {
+        let legit_ip: IpAddr = "140.82.121.4".parse().unwrap();
+        let attacker_ip: IpAddr = "203.0.113.66".parse().unwrap();
+        let dangling_ip: IpAddr = "198.51.100.88".parse().unwrap();
+
+        let mut ptr_map = HashMap::new();
+        ptr_map.insert(legit_ip, "api.github.com".to_string());
+        // Attacker C2 sets PTR to spoof api.github.com
+        ptr_map.insert(attacker_ip, "api.github.com.".to_string());
+        // Host with dangling PTR whose A record returns NXDOMAIN
+        ptr_map.insert(dangling_ip, "stale-ptr.example.org".to_string());
+
+        let mut fwd_map = HashMap::new();
+        fwd_map.insert("api.github.com".to_string(), vec![legit_ip]);
+
+        let backend = StaticDnsBackend::with_forward_records(ptr_map, fwd_map);
+        let mut resolver = CachedDnsResolver::new(
+            Box::new(backend),
+            true,
+            Duration::from_secs(60),
+            Duration::from_secs(30),
+            64,
+        );
+
+        let ok = resolver.resolve(legit_ip);
+        assert!(ok.fcrdns_verified);
+        assert_eq!(ok.hostname.as_deref(), Some("api.github.com"));
+        assert_eq!(ok.domain.as_deref(), Some("github.com"));
+        assert!(is_verified_dns_hostname(ok.hostname.as_deref().unwrap()));
+
+        let spoofed = resolver.resolve(attacker_ip);
+        assert!(!spoofed.fcrdns_verified);
+        assert_eq!(
+            spoofed.hostname.as_deref(),
+            Some("api.github.com (unverified ptr)")
+        );
+        assert_eq!(
+            spoofed.domain, None,
+            "spoofed PTR must never produce a baseline-eligible domain"
+        );
+        assert!(!is_verified_dns_hostname(
+            spoofed.hostname.as_deref().unwrap()
+        ));
+
+        let dangling = resolver.resolve(dangling_ip);
+        assert!(!dangling.fcrdns_verified);
+        assert_eq!(
+            dangling.hostname.as_deref(),
+            Some("stale-ptr.example.org (unverified ptr)")
+        );
+        assert_eq!(dangling.domain, None);
     }
 
     #[test]
@@ -446,6 +627,8 @@ mod tests {
             "::1",
             "fe80::1",
             "fd00::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.5",
         ] {
             let ip: IpAddr = addr.parse().unwrap();
             assert_eq!(

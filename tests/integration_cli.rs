@@ -80,7 +80,7 @@ fn cli_end_to_end_demo_watch_baseline_alerts_and_export() {
     assert!(stats["total_baseline_rules"].as_u64().unwrap() >= 4);
     assert!(stats["open_alerts"].as_u64().unwrap() >= 3);
 
-    // 5. Manually trust an extra destination via CLI
+    // 5. Manually trust an extra destination via CLI with `--protocol any` and Windows path
     let trust = Command::new(bin())
         .args([
             "--db",
@@ -93,12 +93,51 @@ fn cli_end_to_end_demo_watch_baseline_alerts_and_export() {
             "github.com",
             "--port",
             "22",
+            "--protocol",
+            "any",
             "--notes",
             "SSH git push",
         ])
         .output()
         .unwrap();
-    assert!(trust.status.success());
+    assert!(
+        trust.status.success(),
+        "baseline trust --protocol any failed: {}",
+        String::from_utf8_lossy(&trust.stderr)
+    );
+
+    let exp_base = dir.path().join("baseline.json");
+    let exp_base_out = Command::new(bin())
+        .args([
+            "--db",
+            db.to_str().unwrap(),
+            "export",
+            "--dataset",
+            "baseline",
+            "--format",
+            "json",
+            "--process",
+            "git.exe",
+            "--output",
+            exp_base.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(exp_base_out.status.success());
+    let base_val: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&exp_base).unwrap()).unwrap();
+    let base_recs = base_val["records"].as_array().unwrap();
+    assert_eq!(
+        base_recs.len(),
+        2,
+        "`--protocol any` on a domain must insert both tcp4 and tcp6 baseline rules"
+    );
+    for rec in base_recs {
+        assert_eq!(
+            rec["process_name"], "git.exe",
+            "Windows backslash path must extract basename `git.exe` on all platforms"
+        );
+    }
 
     // 6. Export open alerts to CSV and connections to JSON
     let exp_csv = Command::new(bin())
@@ -231,4 +270,108 @@ fn cli_export_redact_and_secure_purge_and_permissions() {
     assert_eq!(stats["total_events"], 0);
     assert_eq!(stats["total_destinations"], 0);
     assert_eq!(stats["open_alerts"], 0);
+}
+
+#[test]
+fn cli_baseline_trust_canonicalizes_ipv6_and_redact_survives_utf8_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("utf8_ipv6.db");
+    let out_json = dir.path().join("baseline_redacted.json");
+
+    // 1. Trust uppercase uncompressed IPv6 with multi-byte UTF-8 Windows path.
+    let trust_v6 = Command::new(bin())
+        .args([
+            "--db",
+            db.to_str().unwrap(),
+            "baseline",
+            "trust",
+            "--process",
+            r"C:\مجلد\app.exe",
+            "--remote",
+            "2620:01EC:0C11:0000:0000:0000:0000:0200",
+            "--port",
+            "443",
+            "--protocol",
+            "any",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        trust_v6.status.success(),
+        "trust IPv6 failed: {}",
+        String::from_utf8_lossy(&trust_v6.stderr)
+    );
+
+    // 2. Trust IPv4-mapped IPv6 with `--protocol any` and Arabic username path.
+    let trust_mapped = Command::new(bin())
+        .args([
+            "--db",
+            db.to_str().unwrap(),
+            "baseline",
+            "trust",
+            "--process",
+            r"C:\Users\أحمد\sync.exe",
+            "--remote",
+            "::ffff:140.82.121.4",
+            "--port",
+            "443",
+            "--protocol",
+            "any",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        trust_mapped.status.success(),
+        "trust IPv4-mapped failed: {}",
+        String::from_utf8_lossy(&trust_mapped.stderr)
+    );
+
+    // 3. Export with `--redact` must succeed with exit 0 (no UTF-8 slice panic).
+    let exp = Command::new(bin())
+        .args([
+            "--db",
+            db.to_str().unwrap(),
+            "export",
+            "--dataset",
+            "baseline",
+            "--format",
+            "json",
+            "--redact",
+            "--output",
+            out_json.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        exp.status.success(),
+        "redacted UTF-8 export failed: {}",
+        String::from_utf8_lossy(&exp.stderr)
+    );
+
+    let parsed: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&out_json).unwrap()).unwrap();
+    let recs = parsed["records"].as_array().unwrap();
+    assert_eq!(recs.len(), 3);
+
+    let v6_rule = recs
+        .iter()
+        .find(|r| r["process_name"] == "app.exe")
+        .expect("app.exe rule");
+    assert_eq!(v6_rule["protocol"], "tcp6");
+    assert_eq!(v6_rule["remote_ip"], "2620:1ec:c11::200");
+    assert_eq!(v6_rule["process_key"], r"c:\مجلد\app.exe");
+
+    let mapped_v4 = recs
+        .iter()
+        .find(|r| r["process_name"] == "sync.exe" && r["protocol"] == "tcp4")
+        .expect("sync.exe tcp4 rule");
+    assert_eq!(mapped_v4["remote_ip"], "140.82.121.4");
+    assert_eq!(mapped_v4["process_key"], r"c:\users\<REDACTED>\sync.exe");
+
+    let mapped_v6 = recs
+        .iter()
+        .find(|r| r["process_name"] == "sync.exe" && r["protocol"] == "tcp6")
+        .expect("sync.exe tcp6 rule");
+    assert_eq!(mapped_v6["remote_ip"], "::ffff:140.82.121.4");
+    assert_eq!(mapped_v6["process_key"], r"c:\users\<REDACTED>\sync.exe");
 }
