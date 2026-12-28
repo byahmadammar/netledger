@@ -338,3 +338,203 @@ fn full_lifecycle_learn_lock_detect_trust_and_export() {
     let header_line = String::from_utf8(empty_csv).unwrap();
     assert!(header_line.starts_with("id,kind,severity,status,process_key"));
 }
+
+#[test]
+fn savepoint_rollback_lru_dns_and_atomic_export_regression() {
+    use netledger::dns::ReverseDnsBackend;
+    use netledger::export::export_to_path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct CountBackend(Arc<AtomicUsize>);
+    impl ReverseDnsBackend for CountBackend {
+        fn lookup_ptr(&self, ip: IpAddr) -> Option<String> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Some(format!("h-{ip}.example.org"))
+        }
+    }
+
+    // 1. Nested savepoint rollback leaves database state untouched on error.
+    let store = Store::open_in_memory(Duration::from_secs(60)).unwrap();
+    let initial = store.baseline_state().unwrap();
+    let err_res: Result<(), netledger::store::StoreError> = store.with_savepoint(|s| {
+        let mut modified = initial.clone();
+        modified.mode = OperatingMode::Monitoring;
+        s.set_baseline_state(&modified)?;
+        Err(netledger::store::StoreError::ParseEnum(
+            "simulated failure".to_string(),
+        ))
+    });
+    assert!(err_res.is_err());
+    assert_eq!(store.baseline_state().unwrap().mode, initial.mode);
+
+    // 2. LRU DNS eviction retains recently-used hot IPs under capacity overflow instead of clearing all.
+    let lookups = Arc::new(AtomicUsize::new(0));
+    let mut resolver = CachedDnsResolver::new(
+        Box::new(CountBackend(Arc::clone(&lookups))),
+        true,
+        Duration::from_secs(300),
+        Duration::from_secs(60),
+        16,
+    );
+    // Insert 8 hot IPs, then 8 cold IPs, then refresh the 8 hot IPs so they are most-recently-used.
+    for h in 1..=8u8 {
+        let _ = resolver.resolve(IpAddr::V4(Ipv4Addr::new(10, 0, 0, h)));
+    }
+    for c in 1..=8u8 {
+        let _ = resolver.resolve(IpAddr::V4(Ipv4Addr::new(10, 1, 0, c)));
+    }
+    for h in 1..=8u8 {
+        let _ = resolver.resolve(IpAddr::V4(Ipv4Addr::new(10, 0, 0, h)));
+    }
+    assert_eq!(lookups.load(Ordering::Relaxed), 16);
+    // Insert 4 new cold IPs to trigger partial eviction (must evict cold IPs, keeping hot IPs warm).
+    for c in 9..=12u8 {
+        let _ = resolver.resolve(IpAddr::V4(Ipv4Addr::new(10, 1, 0, c)));
+    }
+    let before_hot_recheck = lookups.load(Ordering::Relaxed);
+    for h in 1..=8u8 {
+        let _ = resolver.resolve(IpAddr::V4(Ipv4Addr::new(10, 0, 0, h)));
+    }
+    assert_eq!(
+        lookups.load(Ordering::Relaxed),
+        before_hot_recheck,
+        "hot IPs must remain cached after capacity-triggered partial eviction"
+    );
+
+    // 3. Atomic export_to_path overwrites target cleanly and leaves zero `.tmp` siblings behind.
+    let dir = tempfile::tempdir().unwrap();
+    let out_path = dir.path().join("alerts.json");
+    std::fs::write(&out_path, b"stale prior content").unwrap();
+    let count = export_to_path(
+        &store,
+        ExportDataset::Alerts,
+        ExportFormat::Json,
+        &QueryFilter::default(),
+        &out_path,
+    )
+    .unwrap();
+    assert_eq!(count, 0);
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&out_path).unwrap()).unwrap();
+    assert_eq!(parsed["count"], 0);
+    let entries: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec!["alerts.json".to_string()]);
+}
+
+#[test]
+#[ignore = "micro-benchmark; run with `cargo test --release --test integration_engine perf_benchmark_poll_and_dns_cache -- --ignored --nocapture`"]
+fn perf_benchmark_poll_and_dns_cache() {
+    use netledger::dns::ReverseDnsBackend;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    #[derive(Debug)]
+    struct CountingDnsBackend {
+        lookups: Arc<AtomicUsize>,
+    }
+    impl ReverseDnsBackend for CountingDnsBackend {
+        fn lookup_ptr(&self, ip: IpAddr) -> Option<String> {
+            self.lookups.fetch_add(1, Ordering::Relaxed);
+            Some(format!("host-{ip}.example.net"))
+        }
+    }
+
+    // 1. Disk-backed SQLite poll tick with 100 new outbound connections (3 ticks = 300 inserts).
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("bench.db");
+    let cfg = Config {
+        learning_duration: Duration::from_secs(3600),
+        ..Config::default()
+    };
+    let store = Store::open(&db_path, cfg.learning_duration).unwrap();
+
+    let mut frames = VecDeque::new();
+    for tick in 0..3u16 {
+        let mut batch = Vec::with_capacity(100);
+        for i in 0..100u16 {
+            batch.push(conn(
+                1000 + u32::from(i % 10),
+                40_000 + tick * 100 + i,
+                [198, 51, (tick as u8) + 1, (i as u8) + 1],
+                443,
+            ));
+        }
+        frames.push_back(batch);
+    }
+
+    let mut by_pid = HashMap::new();
+    for i in 0..10u32 {
+        by_pid.insert(
+            1000 + i,
+            VecDeque::from([ProcessInfo {
+                pid: 1000 + i,
+                name: format!("svc_{i}.exe"),
+                exe_path: Some(format!(r"C:\Apps\svc_{i}.exe")),
+                sha256: Some(format!("{i:064x}")),
+                signature: SignatureInfo {
+                    status: SignatureStatus::SignedTrusted,
+                    signer: Some("Vendor Inc".to_string()),
+                    is_catalog_signed: false,
+                    detail: None,
+                },
+            }]),
+        );
+    }
+
+    let dns = CachedDnsResolver::new(
+        Box::new(StaticDnsBackend::default()),
+        false,
+        Duration::from_secs(300),
+        Duration::from_secs(60),
+        256,
+    );
+    let mut engine = Engine::new(
+        cfg,
+        store,
+        Box::new(ScriptedCollector { frames }),
+        Box::new(ScriptedInspector { by_pid }),
+        dns,
+    );
+
+    let t0 = Instant::now();
+    let base = Utc::now();
+    for tick in 0..3i64 {
+        let rep = engine
+            .poll_at(base + ChronoDuration::seconds(tick * 5))
+            .unwrap();
+        assert_eq!(rep.new_sessions, 100);
+    }
+    let poll_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    // 2. DNS cache churn workload: capacity 32, 20 hot IPs + 40 one-shot IPs over 5 rounds.
+    let lookups = Arc::new(AtomicUsize::new(0));
+    let mut resolver = CachedDnsResolver::new(
+        Box::new(CountingDnsBackend {
+            lookups: Arc::clone(&lookups),
+        }),
+        true,
+        Duration::from_secs(300),
+        Duration::from_secs(60),
+        32,
+    );
+    for round in 0..5u8 {
+        // Touch 20 hot IPs repeatedly
+        for hot in 1..=20u8 {
+            let _ = resolver.resolve(IpAddr::V4(Ipv4Addr::new(10, 0, 0, hot)));
+        }
+        // Introduce 8 transient IPs that overflow capacity=32
+        for cold in 0..8u8 {
+            let _ = resolver.resolve(IpAddr::V4(Ipv4Addr::new(10, 1, round, cold)));
+        }
+    }
+    println!(
+        "BENCH netledger disk_poll_3x100={poll_ms:.2}ms dns_backend_lookups={}",
+        lookups.load(Ordering::Relaxed)
+    );
+}

@@ -7,10 +7,12 @@ use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use thiserror::Error;
 
 const CURRENT_SCHEMA_VERSION: i64 = 1;
+static SAVEPOINT_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const SCHEMA_V1: &str = r"
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -200,13 +202,26 @@ impl Store {
     pub fn open(path: &Path, default_learning_duration: Duration) -> StoreResult<Self> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
+                let existed = parent.exists();
                 std::fs::create_dir_all(parent)?;
+                #[cfg(unix)]
+                if !existed {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ =
+                        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+                }
             }
         }
         let conn = Connection::open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
         let mut store = Self { conn };
         store.configure_pragmas(false)?;
         store.migrate(default_learning_duration, Utc::now())?;
+        restrict_db_permissions(path)?;
         Ok(store)
     }
 
@@ -221,6 +236,7 @@ impl Store {
 
     fn configure_pragmas(&self, in_memory: bool) -> StoreResult<()> {
         self.conn.busy_timeout(Duration::from_secs(5))?;
+        self.conn.pragma_update(None, "secure_delete", "ON")?;
         if !in_memory {
             self.conn.pragma_update(None, "journal_mode", "WAL")?;
             self.conn.pragma_update(None, "synchronous", "NORMAL")?;
@@ -229,61 +245,92 @@ impl Store {
         Ok(())
     }
 
+    /// Executes `f` inside a nested SQLite `SAVEPOINT`, releasing on `Ok` and rolling back on `Err`.
+    ///
+    /// Safe to compose across nested store operations and outer engine poll-tick transactions.
+    pub fn with_savepoint<T, E, F>(&self, f: F) -> Result<T, E>
+    where
+        E: From<StoreError>,
+        F: FnOnce(&Self) -> Result<T, E>,
+    {
+        let id = SAVEPOINT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let sp = format!("nl_sp_{id}");
+        self.conn
+            .execute_batch(&format!("SAVEPOINT {sp}"))
+            .map_err(StoreError::from)?;
+        match f(self) {
+            Ok(val) => {
+                self.conn
+                    .execute_batch(&format!("RELEASE SAVEPOINT {sp}"))
+                    .map_err(StoreError::from)?;
+                Ok(val)
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch(&format!(
+                    "ROLLBACK TO SAVEPOINT {sp}; RELEASE SAVEPOINT {sp}"
+                ));
+                Err(err)
+            }
+        }
+    }
+
     fn migrate(
         &mut self,
         default_learning_duration: Duration,
         now: DateTime<Utc>,
     ) -> StoreResult<()> {
         self.conn.execute_batch(SCHEMA_V1)?;
-        let current: Option<i64> = self
-            .conn
-            .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
-                r.get(0)
-            })
-            .optional()?
-            .flatten();
+        self.with_savepoint(|store| {
+            let current: Option<i64> = store
+                .conn
+                .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                    r.get(0)
+                })
+                .optional()?
+                .flatten();
 
-        if current.unwrap_or(0) < CURRENT_SCHEMA_VERSION {
-            self.conn.execute(
-                "INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
-                params![CURRENT_SCHEMA_VERSION, now.to_rfc3339()],
-            )?;
-        }
+            if current.unwrap_or(0) < CURRENT_SCHEMA_VERSION {
+                store.conn.execute(
+                    "INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+                    params![CURRENT_SCHEMA_VERSION, now.to_rfc3339()],
+                )?;
+            }
 
-        // Initialize baseline metadata on brand-new databases.
-        let has_mode: Option<String> = self
-            .conn
-            .query_row("SELECT value FROM app_meta WHERE key = 'mode'", [], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        if has_mode.is_none() {
-            let ends_at = if default_learning_duration.is_zero() {
-                None
-            } else {
-                Some(
-                    now + chrono::Duration::from_std(default_learning_duration)
-                        .unwrap_or_else(|_| chrono::Duration::hours(24)),
-                )
-            };
-            let initial_mode = if default_learning_duration.is_zero() {
-                OperatingMode::Monitoring
-            } else {
-                OperatingMode::Learning
-            };
-            let initial_state = BaselineState {
-                mode: initial_mode,
-                learning_started_at: now,
-                learning_ends_at: ends_at,
-                locked_at: if initial_mode == OperatingMode::Monitoring {
-                    Some(now)
-                } else {
+            // Initialize baseline metadata on brand-new databases.
+            let has_mode: Option<String> = store
+                .conn
+                .query_row("SELECT value FROM app_meta WHERE key = 'mode'", [], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            if has_mode.is_none() {
+                let ends_at = if default_learning_duration.is_zero() {
                     None
-                },
-            };
-            self.set_baseline_state(&initial_state)?;
-        }
-        Ok(())
+                } else {
+                    Some(
+                        now + chrono::Duration::from_std(default_learning_duration)
+                            .unwrap_or_else(|_| chrono::Duration::hours(24)),
+                    )
+                };
+                let initial_mode = if default_learning_duration.is_zero() {
+                    OperatingMode::Monitoring
+                } else {
+                    OperatingMode::Learning
+                };
+                let initial_state = BaselineState {
+                    mode: initial_mode,
+                    learning_started_at: now,
+                    learning_ends_at: ends_at,
+                    locked_at: if initial_mode == OperatingMode::Monitoring {
+                        Some(now)
+                    } else {
+                        None
+                    },
+                };
+                store.set_baseline_state(&initial_state)?;
+            }
+            Ok(())
+        })
     }
 
     /// Reads the current persisted baseline operating mode and window timestamps.
@@ -312,25 +359,27 @@ impl Store {
         })
     }
 
-    /// Persists the baseline operating mode and timestamps.
+    /// Persists the baseline operating mode and timestamps atomically.
     pub fn set_baseline_state(&self, state: &BaselineState) -> StoreResult<()> {
-        self.set_meta("mode", state.mode.as_str())?;
-        self.set_meta(
-            "learning_started_at",
-            &state.learning_started_at.to_rfc3339(),
-        )?;
-        self.set_meta(
-            "learning_ends_at",
-            &state
-                .learning_ends_at
-                .map(|t| t.to_rfc3339())
-                .unwrap_or_default(),
-        )?;
-        self.set_meta(
-            "locked_at",
-            &state.locked_at.map(|t| t.to_rfc3339()).unwrap_or_default(),
-        )?;
-        Ok(())
+        self.with_savepoint(|store| {
+            store.set_meta("mode", state.mode.as_str())?;
+            store.set_meta(
+                "learning_started_at",
+                &state.learning_started_at.to_rfc3339(),
+            )?;
+            store.set_meta(
+                "learning_ends_at",
+                &state
+                    .learning_ends_at
+                    .map(|t| t.to_rfc3339())
+                    .unwrap_or_default(),
+            )?;
+            store.set_meta(
+                "locked_at",
+                &state.locked_at.map(|t| t.to_rfc3339()).unwrap_or_default(),
+            )?;
+            Ok(())
+        })
     }
 
     fn get_meta(&self, key: &str) -> StoreResult<Option<String>> {
@@ -371,6 +420,10 @@ impl Store {
     }
 
     /// Inserts or updates a process record from an observed connection.
+    ///
+    /// When `mark_baselined` is `false` (Monitoring mode) and the existing process row is already
+    /// baselined, the stored baseline `sha256` and verified signature fields are preserved so a
+    /// tampered binary cannot silently overwrite its own baseline reference.
     pub fn upsert_process(
         &self,
         obs: &ObservedConnection,
@@ -389,17 +442,33 @@ impl Store {
              ON CONFLICT(process_key) DO UPDATE SET
                 process_name = excluded.process_name,
                 exe_path = COALESCE(excluded.exe_path, processes.exe_path),
-                sha256 = COALESCE(excluded.sha256, processes.sha256),
+                sha256 = CASE
+                    WHEN processes.baselined = 1 AND excluded.baselined = 0 AND processes.sha256 IS NOT NULL
+                        THEN processes.sha256
+                    ELSE COALESCE(excluded.sha256, processes.sha256)
+                END,
                 signature_status = CASE
+                    WHEN processes.baselined = 1 AND excluded.baselined = 0 AND processes.signature_status != 'unknown'
+                        THEN processes.signature_status
                     WHEN excluded.signature_status != 'unknown' THEN excluded.signature_status
                     ELSE processes.signature_status
                 END,
-                signer = COALESCE(excluded.signer, processes.signer),
+                signer = CASE
+                    WHEN processes.baselined = 1 AND excluded.baselined = 0 AND processes.signer IS NOT NULL
+                        THEN processes.signer
+                    ELSE COALESCE(excluded.signer, processes.signer)
+                END,
                 is_catalog_signed = CASE
+                    WHEN processes.baselined = 1 AND excluded.baselined = 0 AND processes.signature_status != 'unknown'
+                        THEN processes.is_catalog_signed
                     WHEN excluded.signature_status != 'unknown' THEN excluded.is_catalog_signed
                     ELSE processes.is_catalog_signed
                 END,
-                signature_detail = COALESCE(excluded.signature_detail, processes.signature_detail),
+                signature_detail = CASE
+                    WHEN processes.baselined = 1 AND excluded.baselined = 0 AND processes.signature_detail IS NOT NULL
+                        THEN processes.signature_detail
+                    ELSE COALESCE(excluded.signature_detail, processes.signature_detail)
+                END,
                 baselined = MAX(processes.baselined, excluded.baselined),
                 last_seen_at = excluded.last_seen_at,
                 total_connections = processes.total_connections + ?11",
@@ -518,94 +587,101 @@ impl Store {
         Ok(self.conn.last_insert_rowid())
     }
 
-    /// Inserts a baseline rule idempotently, returning its rule ID.
+    /// Inserts a baseline rule idempotently and atomically, returning its rule ID.
     pub fn add_baseline_rule(&self, rule: &NewBaselineRule) -> StoreResult<i64> {
+        self.with_savepoint(|store| store.add_baseline_rule_inner(rule))
+    }
+
+    fn add_baseline_rule_inner(&self, rule: &NewBaselineRule) -> StoreResult<i64> {
         let ts = rule.created_at.to_rfc3339();
         let port_val = rule.remote_port.map(i64::from);
         let norm_domain = rule
             .remote_domain
             .as_deref()
             .map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase());
-        self.conn.execute(
-            "INSERT OR IGNORE INTO baseline_rules (
-                process_key, process_name, protocol, remote_ip, remote_domain,
-                remote_port, source, notes, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                rule.process_key,
-                rule.process_name,
-                rule.protocol.as_str(),
-                rule.remote_ip,
-                norm_domain,
-                port_val,
-                rule.source.as_str(),
-                rule.notes,
-                ts,
-            ],
-        )?;
 
-        let id: i64 = self.conn.query_row(
-            "SELECT id FROM baseline_rules
-             WHERE process_key = ?1
-               AND protocol = ?2
-               AND COALESCE(remote_ip, '') = COALESCE(?3, '')
-               AND COALESCE(remote_domain, '') = COALESCE(?4, '')
-               AND COALESCE(remote_port, -1) = COALESCE(?5, -1)",
-            params![
-                rule.process_key,
-                rule.protocol.as_str(),
-                rule.remote_ip,
-                norm_domain,
-                port_val,
-            ],
-            |r| r.get(0),
-        )?;
+        self.with_savepoint(|store| {
+            store.conn.execute(
+                "INSERT OR IGNORE INTO baseline_rules (
+                    process_key, process_name, protocol, remote_ip, remote_domain,
+                    remote_port, source, notes, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    rule.process_key,
+                    rule.process_name,
+                    rule.protocol.as_str(),
+                    rule.remote_ip,
+                    norm_domain,
+                    port_val,
+                    rule.source.as_str(),
+                    rule.notes,
+                    ts,
+                ],
+            )?;
 
-        // Keep process and destination flags in sync.
-        self.conn.execute(
-            "UPDATE processes SET baselined = 1 WHERE process_key = ?1",
-            [&rule.process_key],
-        )?;
-        if let Some(ref ip) = rule.remote_ip {
-            match port_val {
-                Some(p) => {
-                    self.conn.execute(
-                        "UPDATE destinations SET is_baselined = 1
-                         WHERE process_key = ?1 AND protocol = ?2 AND remote_ip = ?3 AND remote_port = ?4",
-                        params![rule.process_key, rule.protocol.as_str(), ip, p],
-                    )?;
-                }
-                None => {
-                    self.conn.execute(
-                        "UPDATE destinations SET is_baselined = 1
-                         WHERE process_key = ?1 AND protocol = ?2 AND remote_ip = ?3",
-                        params![rule.process_key, rule.protocol.as_str(), ip],
-                    )?;
+            let id: i64 = store.conn.query_row(
+                "SELECT id FROM baseline_rules
+                 WHERE process_key = ?1
+                   AND protocol = ?2
+                   AND COALESCE(remote_ip, '') = COALESCE(?3, '')
+                   AND COALESCE(remote_domain, '') = COALESCE(?4, '')
+                   AND COALESCE(remote_port, -1) = COALESCE(?5, -1)",
+                params![
+                    rule.process_key,
+                    rule.protocol.as_str(),
+                    rule.remote_ip,
+                    norm_domain,
+                    port_val,
+                ],
+                |r| r.get(0),
+            )?;
+
+            // Keep process and destination flags in sync.
+            store.conn.execute(
+                "UPDATE processes SET baselined = 1 WHERE process_key = ?1",
+                [&rule.process_key],
+            )?;
+            if let Some(ref ip) = rule.remote_ip {
+                match port_val {
+                    Some(p) => {
+                        store.conn.execute(
+                            "UPDATE destinations SET is_baselined = 1
+                             WHERE process_key = ?1 AND protocol = ?2 AND remote_ip = ?3 AND remote_port = ?4",
+                            params![rule.process_key, rule.protocol.as_str(), ip, p],
+                        )?;
+                    }
+                    None => {
+                        store.conn.execute(
+                            "UPDATE destinations SET is_baselined = 1
+                             WHERE process_key = ?1 AND protocol = ?2 AND remote_ip = ?3",
+                            params![rule.process_key, rule.protocol.as_str(), ip],
+                        )?;
+                    }
                 }
             }
-        }
-        if let Some(ref dom) = norm_domain {
-            match port_val {
-                Some(p) => {
-                    self.conn.execute(
-                        "UPDATE destinations SET is_baselined = 1
-                         WHERE process_key = ?1 AND protocol = ?2
-                           AND (LOWER(remote_domain) = ?3 OR LOWER(remote_hostname) = ?3)
-                           AND remote_port = ?4",
-                        params![rule.process_key, rule.protocol.as_str(), dom, p],
-                    )?;
-                }
-                None => {
-                    self.conn.execute(
-                        "UPDATE destinations SET is_baselined = 1
-                         WHERE process_key = ?1 AND protocol = ?2
-                           AND (LOWER(remote_domain) = ?3 OR LOWER(remote_hostname) = ?3)",
-                        params![rule.process_key, rule.protocol.as_str(), dom],
-                    )?;
+            if let Some(ref dom) = norm_domain {
+                match port_val {
+                    Some(p) => {
+                        store.conn.execute(
+                            "UPDATE destinations SET is_baselined = 1
+                             WHERE process_key = ?1 AND protocol = ?2
+                               AND (LOWER(remote_domain) = ?3 OR LOWER(remote_hostname) = ?3)
+                               AND remote_port = ?4",
+                            params![rule.process_key, rule.protocol.as_str(), dom, p],
+                        )?;
+                    }
+                    None => {
+                        store.conn.execute(
+                            "UPDATE destinations SET is_baselined = 1
+                             WHERE process_key = ?1 AND protocol = ?2
+                               AND (LOWER(remote_domain) = ?3 OR LOWER(remote_hostname) = ?3)",
+                            params![rule.process_key, rule.protocol.as_str(), dom],
+                        )?;
+                    }
                 }
             }
-        }
-        Ok(id)
+            Ok(id)
+        })
     }
 
     /// Checks whether an observed connection matches an existing baseline rule under `scope`.
@@ -770,26 +846,70 @@ impl Store {
         Ok(())
     }
 
-    /// Deletes a baseline rule by ID. Returns `true` if a row was removed.
+    /// Deletes a baseline rule by ID and atomically recomputes `processes.baselined` and
+    /// `destinations.is_baselined` for the affected process. Returns `true` if a row was removed.
     pub fn remove_baseline_rule(&self, id: i64) -> StoreResult<bool> {
-        let changed = self
-            .conn
-            .execute("DELETE FROM baseline_rules WHERE id = ?1", [id])?;
-        Ok(changed > 0)
+        self.with_savepoint(|store| {
+            let process_key: Option<String> = store
+                .conn
+                .query_row(
+                    "SELECT process_key FROM baseline_rules WHERE id = ?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(process_key) = process_key else {
+                return Ok(false);
+            };
+
+            let changed = store
+                .conn
+                .execute("DELETE FROM baseline_rules WHERE id = ?1", [id])?;
+            if changed == 0 {
+                return Ok(false);
+            }
+
+            store.conn.execute(
+                "UPDATE processes
+                 SET baselined = CASE
+                     WHEN EXISTS (SELECT 1 FROM baseline_rules WHERE process_key = ?1) THEN 1
+                     ELSE 0
+                 END
+                 WHERE process_key = ?1",
+                [&process_key],
+            )?;
+            store.conn.execute(
+                "UPDATE destinations
+                 SET is_baselined = CASE
+                     WHEN EXISTS (
+                         SELECT 1 FROM baseline_rules r
+                         WHERE r.process_key = destinations.process_key
+                           AND r.protocol = destinations.protocol
+                           AND (r.remote_port IS NULL OR r.remote_port = destinations.remote_port)
+                           AND (
+                               (r.remote_ip IS NOT NULL AND r.remote_ip = destinations.remote_ip)
+                               OR (r.remote_domain IS NOT NULL AND (
+                                   LOWER(destinations.remote_domain) = LOWER(r.remote_domain)
+                                   OR LOWER(destinations.remote_hostname) = LOWER(r.remote_domain)
+                               ))
+                           )
+                     ) THEN 1
+                     ELSE 0
+                 END
+                 WHERE process_key = ?1",
+                [&process_key],
+            )?;
+
+            Ok(true)
+        })
     }
 
-    /// Clears all baseline rules and restarts learning mode for `learning_duration`.
+    /// Clears all baseline rules and restarts learning mode for `learning_duration` atomically.
     pub fn reset_baseline(
         &mut self,
         now: DateTime<Utc>,
         learning_duration: Duration,
     ) -> StoreResult<()> {
-        let tx = self.conn.transaction()?;
-        tx.execute("DELETE FROM baseline_rules", [])?;
-        tx.execute("UPDATE processes SET baselined = 0", [])?;
-        tx.execute("UPDATE destinations SET is_baselined = 0", [])?;
-        tx.commit()?;
-
         let ends_at = if learning_duration.is_zero() {
             None
         } else {
@@ -808,8 +928,18 @@ impl Store {
             learning_ends_at: ends_at,
             locked_at: None,
         };
-        self.set_baseline_state(&state)?;
-        Ok(())
+
+        self.with_savepoint(|store| {
+            store.conn.execute("DELETE FROM baseline_rules", [])?;
+            store
+                .conn
+                .execute("UPDATE processes SET baselined = 0", [])?;
+            store
+                .conn
+                .execute("UPDATE destinations SET is_baselined = 0", [])?;
+            store.set_baseline_state(&state)?;
+            Ok(())
+        })
     }
 
     /// Records an alert, deduplicating against an existing open alert (or any recent alert
@@ -958,29 +1088,32 @@ impl Store {
         Ok(changed > 0)
     }
 
-    /// Marks an alert as `Trusted` and adds a corresponding `PromotedFromAlert` baseline rule.
+    /// Marks an alert as `Trusted` and adds a corresponding `PromotedFromAlert` baseline rule
+    /// atomically within a single transaction.
     pub fn promote_alert_to_baseline(
         &self,
         alert_id: i64,
         now: DateTime<Utc>,
     ) -> StoreResult<Option<i64>> {
-        let Some(alert) = self.get_alert(alert_id)? else {
-            return Ok(None);
-        };
-        self.update_alert_status(alert_id, AlertStatus::Trusted)?;
-        let rule = NewBaselineRule {
-            process_key: alert.process_key.clone(),
-            process_name: alert.process_name.clone(),
-            protocol: alert.protocol,
-            remote_ip: Some(alert.remote_ip.clone()),
-            remote_domain: alert.remote_domain.clone().or(alert.remote_hostname),
-            remote_port: Some(alert.remote_port),
-            source: BaselineSource::PromotedFromAlert,
-            notes: Some(format!("Promoted from alert #{alert_id}")),
-            created_at: now,
-        };
-        let rule_id = self.add_baseline_rule(&rule)?;
-        Ok(Some(rule_id))
+        self.with_savepoint(|store| {
+            let Some(alert) = store.get_alert(alert_id)? else {
+                return Ok(None);
+            };
+            store.update_alert_status(alert_id, AlertStatus::Trusted)?;
+            let rule = NewBaselineRule {
+                process_key: alert.process_key.clone(),
+                process_name: alert.process_name.clone(),
+                protocol: alert.protocol,
+                remote_ip: Some(alert.remote_ip.clone()),
+                remote_domain: alert.remote_domain.clone().or(alert.remote_hostname),
+                remote_port: Some(alert.remote_port),
+                source: BaselineSource::PromotedFromAlert,
+                notes: Some(format!("Promoted from alert #{alert_id}")),
+                created_at: now,
+            };
+            let rule_id = store.add_baseline_rule(&rule)?;
+            Ok(Some(rule_id))
+        })
     }
 
     /// Queries individual logged connection events matching `filter` (newest first).
@@ -1315,6 +1448,57 @@ impl Store {
         )?;
         Ok(deleted)
     }
+
+    /// Securely purges historical connection events, stale destinations, and resolved alerts
+    /// older than `cutoff`, then truncates the WAL and runs `VACUUM` with `secure_delete=ON`.
+    pub fn purge_older_than(&self, cutoff: DateTime<Utc>) -> StoreResult<PurgeSummary> {
+        let cutoff_str = cutoff.to_rfc3339();
+        let events_deleted = self.conn.execute(
+            "DELETE FROM connection_events WHERE observed_at < ?1",
+            [&cutoff_str],
+        )?;
+        let alerts_deleted = self
+            .conn
+            .execute("DELETE FROM alerts WHERE last_seen_at < ?1", [&cutoff_str])?;
+        let destinations_deleted = self.conn.execute(
+            "DELETE FROM destinations WHERE last_seen_at < ?1",
+            [&cutoff_str],
+        )?;
+        self.reclaim_deleted_pages()?;
+        Ok(PurgeSummary {
+            events_deleted,
+            alerts_deleted,
+            destinations_deleted,
+        })
+    }
+
+    /// Securely wipes all connection events, alerts, and destinations (preserving baseline rules)
+    /// and reclaims free pages via WAL truncate + `VACUUM`.
+    pub fn purge_all_history(&self) -> StoreResult<PurgeSummary> {
+        let events_deleted = self.conn.execute("DELETE FROM connection_events", [])?;
+        let alerts_deleted = self.conn.execute("DELETE FROM alerts", [])?;
+        let destinations_deleted = self.conn.execute("DELETE FROM destinations", [])?;
+        self.reclaim_deleted_pages()?;
+        Ok(PurgeSummary {
+            events_deleted,
+            alerts_deleted,
+            destinations_deleted,
+        })
+    }
+
+    fn reclaim_deleted_pages(&self) -> StoreResult<()> {
+        self.conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
+        Ok(())
+    }
+}
+
+/// Counts of historical ledger rows removed by a secure purge operation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PurgeSummary {
+    pub events_deleted: usize,
+    pub alerts_deleted: usize,
+    pub destinations_deleted: usize,
 }
 
 fn parse_ts(s: &str) -> StoreResult<DateTime<Utc>> {
@@ -1519,4 +1703,29 @@ fn map_alert_row(row: &Row<'_>) -> rusqlite::Result<StoreResult<Alert>> {
             occurrence_count: occurrence_count as u64,
         })
     })())
+}
+
+#[cfg(unix)]
+fn restrict_db_permissions(path: &Path) -> StoreResult<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let owner_only = std::fs::Permissions::from_mode(0o600);
+    if path.exists() {
+        std::fs::set_permissions(path, owner_only.clone())?;
+    }
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let sidecar_path = std::path::PathBuf::from(sidecar);
+        if sidecar_path.exists() {
+            std::fs::set_permissions(&sidecar_path, owner_only.clone())?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
+fn restrict_db_permissions(_path: &Path) -> StoreResult<()> {
+    Ok(())
 }

@@ -292,3 +292,306 @@ fn alert_dedup_cooldown_promotion_and_event_pruning() {
         1
     );
 }
+
+#[test]
+fn remove_baseline_rule_clears_stale_process_and_destination_flags() {
+    use netledger::baseline::{evaluate_and_record, lock_baseline};
+    use netledger::config::Config;
+
+    let store = Store::open_in_memory(Duration::from_secs(3600)).unwrap();
+    let cfg = Config::default();
+    let t0 = Utc::now();
+
+    let mut obs = sample_obs(
+        "tool.exe",
+        r"C:\Apps\tool.exe",
+        [198, 51, 100, 10],
+        Some("api.example.com"),
+        Some("example.com"),
+        443,
+        SignatureStatus::SignedTrusted,
+    );
+    obs.observed_at = t0;
+    let learned = evaluate_and_record(&store, &cfg, &obs, true).unwrap();
+    let rule_id = learned.matched_rule_id.expect("learned rule id");
+    lock_baseline(&store, t0 + ChronoDuration::seconds(10)).unwrap();
+
+    assert!(
+        store
+            .get_process(&obs.process_key)
+            .unwrap()
+            .unwrap()
+            .baselined
+    );
+    assert!(store
+        .query_destinations(&QueryFilter::default())
+        .unwrap()
+        .iter()
+        .all(|d| d.is_baselined));
+
+    assert!(store.remove_baseline_rule(rule_id).unwrap());
+
+    assert!(
+        !store
+            .get_process(&obs.process_key)
+            .unwrap()
+            .unwrap()
+            .baselined,
+        "processes.baselined must be cleared when last rule is removed"
+    );
+    assert!(
+        store
+            .query_destinations(&QueryFilter::default())
+            .unwrap()
+            .iter()
+            .all(|d| !d.is_baselined),
+        "destinations.is_baselined must be cleared when covering rule is removed"
+    );
+
+    // Subsequent monitoring-mode connection must raise NewProcess (not NewDestination).
+    let mut later = obs;
+    later.observed_at = t0 + ChronoDuration::seconds(20);
+    let outcome = evaluate_and_record(&store, &cfg, &later, true).unwrap();
+    assert!(!outcome.is_baselined);
+    let alerts = store.query_alerts(&QueryFilter::default()).unwrap();
+    assert!(
+        alerts.iter().any(|a| a.kind == AlertKind::NewProcess),
+        "expected NewProcess alert after removing process's only baseline rule, got: {alerts:?}"
+    );
+}
+
+#[test]
+fn monitoring_mode_preserves_baselined_sha256_and_signature_against_tampered_binary() {
+    use netledger::baseline::{evaluate_and_record, lock_baseline};
+    use netledger::config::Config;
+
+    let store = Store::open_in_memory(Duration::from_secs(3600)).unwrap();
+    let cfg = Config::default();
+    let t0 = Utc::now();
+
+    let good_hash = "11".repeat(32);
+    let bad_hash = "99".repeat(32);
+
+    let mut good = sample_obs(
+        "Code.exe",
+        r"C:\Apps\Code.exe",
+        [198, 51, 100, 20],
+        Some("update.code.example"),
+        Some("code.example"),
+        443,
+        SignatureStatus::SignedTrusted,
+    );
+    good.sha256 = Some(good_hash.clone());
+    good.observed_at = t0;
+    evaluate_and_record(&store, &cfg, &good, true).unwrap();
+    lock_baseline(&store, t0 + ChronoDuration::seconds(5)).unwrap();
+
+    // First tampered observation emits BinaryChanged alert.
+    let mut tampered = good.clone();
+    tampered.sha256 = Some(bad_hash.clone());
+    tampered.signature_status = SignatureStatus::Unsigned;
+    tampered.signer = None;
+    tampered.observed_at = t0 + ChronoDuration::seconds(10);
+    let first = evaluate_and_record(&store, &cfg, &tampered, true).unwrap();
+    let first_alert_id = match first.alerts[0] {
+        AlertOutcome::Created(id) | AlertOutcome::UpdatedExisting(id) => id,
+    };
+    store
+        .update_alert_status(first_alert_id, AlertStatus::Acknowledged)
+        .unwrap();
+
+    // Stored baseline reference must remain the original trusted hash and signature.
+    let proc_rec = store.get_process(&good.process_key).unwrap().unwrap();
+    assert_eq!(proc_rec.sha256.as_deref(), Some(good_hash.as_str()));
+    assert_eq!(proc_rec.signature_status, SignatureStatus::SignedTrusted);
+
+    // After cooldown expires, tampered binary MUST still trigger a fresh BinaryChanged alert.
+    let mut after_cd = tampered;
+    after_cd.observed_at = t0
+        + ChronoDuration::seconds(10)
+        + ChronoDuration::from_std(cfg.alert_cooldown).unwrap()
+        + ChronoDuration::seconds(15);
+    let second = evaluate_and_record(&store, &cfg, &after_cd, true).unwrap();
+    assert!(
+        second
+            .alerts
+            .iter()
+            .any(|a| matches!(a, AlertOutcome::Created(_))),
+        "tampered binary must continue raising BinaryChanged after cooldown"
+    );
+}
+
+#[test]
+fn sqlite_mutations_roll_back_atomically_and_export_preserves_existing_file_on_error() {
+    use netledger::baseline::{evaluate_and_record, lock_baseline};
+    use netledger::config::Config;
+    use netledger::export::{export_to_path, ExportDataset, ExportFormat};
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let db_path = tmp.path().join("atomic.db");
+    let mut store = Store::open(&db_path, Duration::from_secs(3600)).unwrap();
+    let cfg = Config::default();
+    let t0 = Utc::now();
+
+    // Seed baseline + lock + create an open alert.
+    let mut base_obs = sample_obs(
+        "app.exe",
+        r"C:\Apps\app.exe",
+        [198, 51, 100, 30],
+        None,
+        None,
+        443,
+        SignatureStatus::SignedTrusted,
+    );
+    base_obs.observed_at = t0;
+    evaluate_and_record(&store, &cfg, &base_obs, true).unwrap();
+    lock_baseline(&store, t0 + ChronoDuration::seconds(5)).unwrap();
+
+    let mut anom = base_obs.clone();
+    anom.remote_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 55));
+    anom.observed_at = t0 + ChronoDuration::seconds(10);
+    let anom_out = evaluate_and_record(&store, &cfg, &anom, true).unwrap();
+    let AlertOutcome::Created(alert_id) = anom_out.alerts[0] else {
+        panic!("expected Created alert");
+    };
+
+    let raw_conn = rusqlite::Connection::open(&db_path).unwrap();
+
+    // 1. Inject failure into baseline_rules insert -> promote_alert_to_baseline must roll back alert status.
+    raw_conn
+        .execute_batch(
+            "CREATE TRIGGER fail_br BEFORE INSERT ON baseline_rules
+             BEGIN SELECT RAISE(ABORT, 'injected_br_fail'); END;",
+        )
+        .unwrap();
+    assert!(store
+        .promote_alert_to_baseline(alert_id, t0 + ChronoDuration::seconds(15))
+        .is_err());
+    raw_conn.execute_batch("DROP TRIGGER fail_br;").unwrap();
+    assert_eq!(
+        store.get_alert(alert_id).unwrap().unwrap().status,
+        AlertStatus::Open,
+        "alert status must roll back to Open when baseline_rules insert fails"
+    );
+
+    // 2. Inject failure into app_meta learning_ends_at -> reset_baseline must roll back rule deletion.
+    raw_conn
+        .execute_batch(
+            "CREATE TRIGGER fail_meta BEFORE UPDATE ON app_meta
+             WHEN NEW.key = 'learning_ends_at'
+             BEGIN SELECT RAISE(ABORT, 'injected_meta_fail'); END;",
+        )
+        .unwrap();
+    assert!(store
+        .reset_baseline(t0 + ChronoDuration::seconds(20), Duration::from_secs(600))
+        .is_err());
+    raw_conn.execute_batch("DROP TRIGGER fail_meta;").unwrap();
+    assert_eq!(
+        store
+            .query_baseline_rules(&QueryFilter::default())
+            .unwrap()
+            .len(),
+        1,
+        "baseline rules must roll back when reset_baseline fails mid-way"
+    );
+    assert_eq!(
+        store.baseline_state().unwrap().mode,
+        OperatingMode::Monitoring
+    );
+
+    // 3. Inject failure into connection_events insert -> evaluate_and_record must roll back all tables.
+    let before_alerts = store.query_alerts(&QueryFilter::default()).unwrap().len();
+    let before_dests = store
+        .query_destinations(&QueryFilter::default())
+        .unwrap()
+        .len();
+    raw_conn
+        .execute_batch(
+            "CREATE TRIGGER fail_ev BEFORE INSERT ON connection_events
+             BEGIN SELECT RAISE(ABORT, 'injected_ev_fail'); END;",
+        )
+        .unwrap();
+    let mut third = base_obs;
+    third.remote_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99));
+    third.observed_at = t0 + ChronoDuration::seconds(30);
+    assert!(evaluate_and_record(&store, &cfg, &third, true).is_err());
+    raw_conn.execute_batch("DROP TRIGGER fail_ev;").unwrap();
+    assert_eq!(
+        store.query_alerts(&QueryFilter::default()).unwrap().len(),
+        before_alerts,
+        "alerts must roll back when connection_events insert fails"
+    );
+    assert_eq!(
+        store
+            .query_destinations(&QueryFilter::default())
+            .unwrap()
+            .len(),
+        before_dests,
+        "destinations must roll back when connection_events insert fails"
+    );
+
+    // 4. Atomic export_to_path preserves pre-existing file if SQLite query fails mid-export.
+    let out_file = tmp.path().join("alerts.json");
+    let sentinel = r#"{"previous":"valid"}"#;
+    std::fs::write(&out_file, sentinel).unwrap();
+    raw_conn
+        .execute(
+            "UPDATE alerts SET status = 'corrupt_enum' WHERE id = ?1",
+            [alert_id],
+        )
+        .unwrap();
+    assert!(export_to_path(
+        &store,
+        ExportDataset::Alerts,
+        ExportFormat::Json,
+        &QueryFilter::default(),
+        &out_file,
+    )
+    .is_err());
+    assert_eq!(
+        std::fs::read_to_string(&out_file).unwrap(),
+        sentinel,
+        "pre-existing export file must not be truncated on export failure"
+    );
+    let leaked: Vec<_> = std::fs::read_dir(tmp.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().contains("netledger-tmp"))
+        .collect();
+    assert!(leaked.is_empty(), "temp file leaked: {leaked:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn sqlite_database_uses_owner_only_permissions_on_unix() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("private-ledger.db");
+    let _store = Store::open(&db_path, Duration::from_secs(60)).unwrap();
+
+    let mode = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        mode, 0o600,
+        "expected SQLite ledger DB to be owner-only (0600), got {mode:o}"
+    );
+
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = db_path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let sidecar_path = std::path::PathBuf::from(sidecar);
+        if sidecar_path.exists() {
+            let sidecar_mode = std::fs::metadata(&sidecar_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                sidecar_mode,
+                0o600,
+                "expected SQLite sidecar {} to be owner-only (0600), got {sidecar_mode:o}",
+                sidecar_path.display()
+            );
+        }
+    }
+}
