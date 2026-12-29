@@ -7,6 +7,7 @@ use crate::baseline::{domain_for_scope, trust_manual_destination};
 use crate::engine::{Engine, LiveConnection, PollReport};
 use crate::export::export_to_path;
 use crate::model::{AlertStatus, ObservedConnection, OperatingMode, QueryFilter};
+use crate::sanitize::{format_addr_port, sanitize_display};
 use crate::tui::app::{AppAction, StoreSnapshot, TuiApp};
 use anyhow::Result;
 use chrono::Utc;
@@ -20,47 +21,60 @@ use ratatui::Terminal;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 
-/// Guard that guarantees terminal restoration on normal exit or panic.
-struct TerminalGuard {
-    alt_screen_entered: bool,
-    restored: bool,
-}
+static PANIC_HOOK_ONCE: Once = Once::new();
+static RAW_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static ALT_SCREEN_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-impl TerminalGuard {
-    fn restore_now(&mut self) {
-        if self.restored {
-            return;
-        }
-        self.restored = true;
+/// Idempotently restores raw mode, alternate screen, and cursor visibility.
+///
+/// Safe to invoke concurrently or repeatedly from [`TerminalGuard::drop`],
+/// [`WorkerShutdownGuard::drop`], and the global panic hook (covering `panic = "abort"`).
+pub fn restore_terminal_idempotent() {
+    let was_alt = ALT_SCREEN_ACTIVE.swap(false, Ordering::SeqCst);
+    let was_raw = RAW_MODE_ACTIVE.swap(false, Ordering::SeqCst);
+
+    if was_alt {
+        let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
+    } else if was_raw {
+        let _ = execute!(io::stdout(), crossterm::cursor::Show);
+    }
+    if was_raw {
         let _ = disable_raw_mode();
-        if self.alt_screen_entered {
-            let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
-        } else {
-            let _ = execute!(io::stdout(), crossterm::cursor::Show);
-        }
     }
 }
 
+fn install_panic_hook_once() {
+    PANIC_HOOK_ONCE.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            restore_terminal_idempotent();
+            previous(info);
+        }));
+    });
+}
+
+/// RAII guard that guarantees terminal restoration on normal exit, `?` error return, or panic.
+struct TerminalGuard;
+
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        self.restore_now();
+        restore_terminal_idempotent();
     }
 }
 
 struct WorkerShutdownGuard<'a> {
     shutdown: &'a AtomicBool,
     cmd_tx: &'a Sender<WorkerCommand>,
-    term_guard: &'a mut TerminalGuard,
 }
 
 impl Drop for WorkerShutdownGuard<'_> {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Relaxed);
+        self.shutdown.store(true, Ordering::SeqCst);
         let _ = self.cmd_tx.send(WorkerCommand::Quit);
-        self.term_guard.restore_now();
+        restore_terminal_idempotent();
     }
 }
 
@@ -87,25 +101,26 @@ enum WorkerUpdate {
     Error(String),
 }
 
-/// Launches the interactive NetLedger ratatui TUI until the user quits (`q` / `Ctrl+C`).
+/// Launches the interactive NetLedger ratatui TUI until the user quits (`q` / `Esc` / `Ctrl+C`).
 ///
 /// All potentially slow OS socket polls, reverse/forward DNS queries, binary SHA-256 hashing,
 /// `WinVerifyTrust` calls, and SQLite transactions run on a dedicated background worker thread
-/// communicating over `mpsc` channels so keyboard navigation and `q`/`Ctrl+C` remain responsive.
+/// communicating over `mpsc` channels so keyboard navigation and exit keys remain instant.
 pub fn run_tui(engine: &mut Engine) -> Result<()> {
     let initial_snapshot = StoreSnapshot::capture(engine.store())?;
     let mut app = TuiApp::new(engine.backend_name(), initial_snapshot.stats.clone());
     app.apply_store_snapshot(initial_snapshot);
     app.set_status("Scanning active outbound connections...");
 
+    install_panic_hook_once();
+
     enable_raw_mode()?;
-    let mut guard = TerminalGuard {
-        alt_screen_entered: false,
-        restored: false,
-    };
+    RAW_MODE_ACTIVE.store(true, Ordering::SeqCst);
+    let _term_guard = TerminalGuard;
+
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
-    guard.alt_screen_entered = true;
+    execute!(stdout, EnterAlternateScreen, crossterm::cursor::Hide)?;
+    ALT_SCREEN_ACTIVE.store(true, Ordering::SeqCst);
 
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
@@ -136,7 +151,6 @@ pub fn run_tui(engine: &mut Engine) -> Result<()> {
         let _shutdown_guard = WorkerShutdownGuard {
             shutdown: &shutdown,
             cmd_tx: &cmd_tx,
-            term_guard: &mut guard,
         };
 
         run_ui_event_loop(
@@ -169,14 +183,16 @@ where
         terminal.draw(|frame| ui::render(frame, app))?;
 
         if app.should_quit {
-            shutdown.store(true, Ordering::Relaxed);
+            shutdown.store(true, Ordering::SeqCst);
             let _ = cmd_tx.send(WorkerCommand::Quit);
             break;
         }
 
         if event::poll(Duration::from_millis(50))? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind == KeyEventKind::Press {
+            match event::read()? {
+                Event::Key(key)
+                    if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+                {
                     let selected_live =
                         app.selected_live().map(|l| Box::new(l.observation.clone()));
                     let action = app.handle_key(key);
@@ -184,7 +200,7 @@ where
                     match action {
                         AppAction::None => {}
                         AppAction::Quit => {
-                            shutdown.store(true, Ordering::Relaxed);
+                            shutdown.store(true, Ordering::SeqCst);
                             let _ = cmd_tx.send(WorkerCommand::Quit);
                             break;
                         }
@@ -196,6 +212,8 @@ where
                         }
                     }
                 }
+                // Resize and other terminal events fall through and trigger immediate redraw on the next loop tick.
+                _ => {}
             }
         }
     }
@@ -217,11 +235,11 @@ fn apply_worker_update(app: &mut TuiApp, update: WorkerUpdate) {
             }
             app.apply_store_snapshot(snapshot);
             if let Some(msg) = status_message {
-                app.set_status(msg);
+                app.set_status(sanitize_display(&msg));
             }
         }
         WorkerUpdate::Error(msg) => {
-            app.set_status(msg);
+            app.set_status(sanitize_display(&msg));
         }
     }
 }
@@ -248,7 +266,10 @@ fn run_engine_worker(
             .and_then(|r| Ok((r, StoreSnapshot::capture(engine.store())?)))
         {
             Ok((report, snapshot)) => WorkerUpdate::PollCompleted { report, snapshot },
-            Err(err) => WorkerUpdate::Error(format!("Initial poll error: {err}")),
+            Err(err) => WorkerUpdate::Error(format!(
+                "Initial poll error: {}",
+                sanitize_display(&err.to_string())
+            )),
         };
         if !send_update(update_tx, update) {
             return;
@@ -278,7 +299,10 @@ fn run_engine_worker(
                 .and_then(|r| Ok((r, StoreSnapshot::capture(engine.store())?)))
             {
                 Ok((report, snapshot)) => WorkerUpdate::PollCompleted { report, snapshot },
-                Err(err) => WorkerUpdate::Error(format!("Poll error: {err}")),
+                Err(err) => WorkerUpdate::Error(format!(
+                    "Poll error: {}",
+                    sanitize_display(&err.to_string())
+                )),
             };
             // Update `last_poll` AFTER poll completion so slow DNS/WinVerifyTrust polls never
             // cause continuous back-to-back poll starvation.
@@ -341,7 +365,10 @@ fn handle_worker_command(
                             status_message,
                         }
                     }
-                    Err(err) => WorkerUpdate::Error(format!("Refresh error: {err}")),
+                    Err(err) => WorkerUpdate::Error(format!(
+                        "Refresh error: {}",
+                        sanitize_display(&err.to_string())
+                    )),
                 };
                 *last_poll = Instant::now();
                 return send_update(update_tx, update);
@@ -353,7 +380,10 @@ fn handle_worker_command(
                     snapshot,
                     status_message,
                 },
-                Err(err) => WorkerUpdate::Error(format!("Action error: {err}")),
+                Err(err) => WorkerUpdate::Error(format!(
+                    "Action error: {}",
+                    sanitize_display(&err.to_string())
+                )),
             };
             send_update(update_tx, update)
         }
@@ -427,8 +457,9 @@ fn perform_engine_action(
                 )?;
                 updated_live = Some(engine.refresh_active_sessions()?);
                 status_msg = Some(format!(
-                    "Trusted {} -> {}:{} (rule #{rule_id})",
-                    o.process_name, o.remote_ip, o.remote_port
+                    "Trusted {} -> {} (rule #{rule_id})",
+                    sanitize_display(&o.process_name),
+                    format_addr_port(o.remote_ip, o.remote_port)
                 ));
             }
         }
@@ -456,7 +487,7 @@ fn perform_engine_action(
             status_msg = Some(format!(
                 "Exported {count} {} rows -> {}",
                 dataset.as_str(),
-                out_path.display()
+                sanitize_display(&out_path.display().to_string())
             ));
         }
     }
@@ -514,6 +545,20 @@ mod tests {
             std::thread::sleep(self.delay);
             None
         }
+    }
+
+    #[test]
+    fn terminal_restore_guard_is_idempotent_when_inactive_and_across_drop() {
+        assert!(!RAW_MODE_ACTIVE.load(Ordering::SeqCst));
+        assert!(!ALT_SCREEN_ACTIVE.load(Ordering::SeqCst));
+        install_panic_hook_once();
+        install_panic_hook_once();
+        restore_terminal_idempotent();
+        {
+            let _guard = TerminalGuard;
+        }
+        assert!(!RAW_MODE_ACTIVE.load(Ordering::SeqCst));
+        assert!(!ALT_SCREEN_ACTIVE.load(Ordering::SeqCst));
     }
 
     #[test]

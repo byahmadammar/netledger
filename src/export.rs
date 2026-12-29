@@ -250,12 +250,20 @@ fn replace_file_atomically(tmp_path: &Path, dest: &Path) -> std::io::Result<()> 
     }
 }
 
-/// Neutralizes spreadsheet formula injection (`=`, `+`, `-`, `@`, `\t`, `\r`, `\n`, or any
-/// leading whitespace followed by a formula trigger) in a CSV cell by prepending a single quote `'`
-/// per OWASP CSV Injection guidelines.
+const CSV_FORMULA_TRIGGERS: &[char] = &['=', '+', '-', '@', '\t', '\r', '\n', '|'];
+
+/// Neutralizes spreadsheet formula injection (`=`, `+`, `-`, `@`, `\t`, `\r`, `\n`, `|`, or any
+/// leading whitespace/control/`BiDi` prefix followed by a formula trigger) in a CSV cell by
+/// prepending a single quote `'` per OWASP CSV Injection guidelines.
 pub fn sanitize_csv_cell(value: &str) -> String {
-    if value.starts_with(['=', '+', '-', '@', '\t', '\r', '\n'])
-        || value.trim_start().starts_with(['=', '+', '-', '@'])
+    let trimmed_leading = value.trim_start_matches(|c: char| {
+        c.is_whitespace()
+            || c.is_control()
+            || crate::sanitize::is_bidi_control(c)
+            || c == '\u{FEFF}'
+    });
+    if value.starts_with(CSV_FORMULA_TRIGGERS)
+        || trimmed_leading.starts_with(['=', '+', '-', '@', '|'])
     {
         format!("'{value}")
     } else {
@@ -263,16 +271,19 @@ pub fn sanitize_csv_cell(value: &str) -> String {
     }
 }
 
-fn sanitize_csv_str(s: &mut String) {
-    let sanitized = sanitize_csv_cell(s);
-    if sanitized.len() != s.len() {
-        *s = sanitized;
+fn clean_export_str(s: &mut String, is_csv: bool) {
+    *s = crate::sanitize::sanitize_display(s);
+    if is_csv {
+        let sanitized = sanitize_csv_cell(s);
+        if sanitized.len() != s.len() {
+            *s = sanitized;
+        }
     }
 }
 
-fn sanitize_csv_opt(opt: &mut Option<String>) {
+fn clean_export_opt(opt: &mut Option<String>, is_csv: bool) {
     if let Some(ref mut s) = opt {
-        sanitize_csv_str(s);
+        clean_export_str(s, is_csv);
     }
 }
 
@@ -321,17 +332,15 @@ pub fn export_to_writer_with_options<W: Write>(
                         &mut row.remote_domain,
                     );
                 }
-                if is_csv {
-                    sanitize_csv_str(&mut row.process_key);
-                    sanitize_csv_str(&mut row.process_name);
-                    sanitize_csv_opt(&mut row.exe_path);
-                    sanitize_csv_opt(&mut row.sha256);
-                    sanitize_csv_opt(&mut row.signer);
-                    sanitize_csv_str(&mut row.local_ip);
-                    sanitize_csv_str(&mut row.remote_ip);
-                    sanitize_csv_opt(&mut row.remote_hostname);
-                    sanitize_csv_opt(&mut row.remote_domain);
-                }
+                clean_export_str(&mut row.process_key, is_csv);
+                clean_export_str(&mut row.process_name, is_csv);
+                clean_export_opt(&mut row.exe_path, is_csv);
+                clean_export_opt(&mut row.sha256, is_csv);
+                clean_export_opt(&mut row.signer, is_csv);
+                clean_export_str(&mut row.local_ip, is_csv);
+                clean_export_str(&mut row.remote_ip, is_csv);
+                clean_export_opt(&mut row.remote_hostname, is_csv);
+                clean_export_opt(&mut row.remote_domain, is_csv);
             }
             write_records(dataset, format, &rows, writer)?;
             Ok(rows.len())
@@ -350,15 +359,13 @@ pub fn export_to_writer_with_options<W: Write>(
                         &mut row.remote_domain,
                     );
                 }
-                if is_csv {
-                    sanitize_csv_str(&mut row.process_key);
-                    sanitize_csv_str(&mut row.process_name);
-                    sanitize_csv_opt(&mut row.exe_path);
-                    sanitize_csv_opt(&mut row.signer);
-                    sanitize_csv_str(&mut row.remote_ip);
-                    sanitize_csv_opt(&mut row.remote_hostname);
-                    sanitize_csv_opt(&mut row.remote_domain);
-                }
+                clean_export_str(&mut row.process_key, is_csv);
+                clean_export_str(&mut row.process_name, is_csv);
+                clean_export_opt(&mut row.exe_path, is_csv);
+                clean_export_opt(&mut row.signer, is_csv);
+                clean_export_str(&mut row.remote_ip, is_csv);
+                clean_export_opt(&mut row.remote_hostname, is_csv);
+                clean_export_opt(&mut row.remote_domain, is_csv);
             }
             write_records(dataset, format, &rows, writer)?;
             Ok(rows.len())
@@ -378,16 +385,14 @@ pub fn export_to_writer_with_options<W: Write>(
                         &mut row.remote_domain,
                     );
                 }
-                if is_csv {
-                    sanitize_csv_str(&mut row.process_key);
-                    sanitize_csv_str(&mut row.process_name);
-                    sanitize_csv_opt(&mut row.exe_path);
-                    sanitize_csv_opt(&mut row.signer);
-                    sanitize_csv_str(&mut row.remote_ip);
-                    sanitize_csv_opt(&mut row.remote_hostname);
-                    sanitize_csv_opt(&mut row.remote_domain);
-                    sanitize_csv_str(&mut row.reason);
-                }
+                clean_export_str(&mut row.process_key, is_csv);
+                clean_export_str(&mut row.process_name, is_csv);
+                clean_export_opt(&mut row.exe_path, is_csv);
+                clean_export_opt(&mut row.signer, is_csv);
+                clean_export_str(&mut row.remote_ip, is_csv);
+                clean_export_opt(&mut row.remote_hostname, is_csv);
+                clean_export_opt(&mut row.remote_domain, is_csv);
+                clean_export_str(&mut row.reason, is_csv);
             }
             write_records(dataset, format, &rows, writer)?;
             Ok(rows.len())
@@ -412,13 +417,11 @@ pub fn export_to_writer_with_options<W: Write>(
                         }
                     }
                 }
-                if is_csv {
-                    sanitize_csv_str(&mut row.process_key);
-                    sanitize_csv_str(&mut row.process_name);
-                    sanitize_csv_opt(&mut row.remote_ip);
-                    sanitize_csv_opt(&mut row.remote_domain);
-                    sanitize_csv_opt(&mut row.notes);
-                }
+                clean_export_str(&mut row.process_key, is_csv);
+                clean_export_str(&mut row.process_name, is_csv);
+                clean_export_opt(&mut row.remote_ip, is_csv);
+                clean_export_opt(&mut row.remote_domain, is_csv);
+                clean_export_opt(&mut row.notes, is_csv);
             }
             write_records(dataset, format, &rows, writer)?;
             Ok(rows.len())
@@ -432,14 +435,12 @@ pub fn export_to_writer_with_options<W: Write>(
                         *exe = redact_user_paths(exe);
                     }
                 }
-                if is_csv {
-                    sanitize_csv_str(&mut row.process_key);
-                    sanitize_csv_str(&mut row.process_name);
-                    sanitize_csv_opt(&mut row.exe_path);
-                    sanitize_csv_opt(&mut row.sha256);
-                    sanitize_csv_opt(&mut row.signer);
-                    sanitize_csv_opt(&mut row.signature_detail);
-                }
+                clean_export_str(&mut row.process_key, is_csv);
+                clean_export_str(&mut row.process_name, is_csv);
+                clean_export_opt(&mut row.exe_path, is_csv);
+                clean_export_opt(&mut row.sha256, is_csv);
+                clean_export_opt(&mut row.signer, is_csv);
+                clean_export_opt(&mut row.signature_detail, is_csv);
             }
             write_records(dataset, format, &rows, writer)?;
             Ok(rows.len())
@@ -486,20 +487,23 @@ pub fn redact_user_paths(input: &str) -> String {
             while seg_end < bytes.len()
                 && !matches!(
                     bytes[seg_end],
-                    b'\\' | b'/' | b'"' | b'\'' | b' ' | b'\t' | b'\r' | b'\n'
+                    b'\\' | b'/' | b'"' | b'\'' | b' ' | b'\t' | b'\r' | b'\n' | b'\0'
                 )
             {
                 seg_end += 1;
             }
-            let seg = &input[prefix_end..seg_end];
-            if !seg.is_empty()
-                && !seg.eq_ignore_ascii_case("public")
-                && !seg.eq_ignore_ascii_case("default")
+            if let (Some(prefix), Some(seg)) =
+                (input.get(i..prefix_end), input.get(prefix_end..seg_end))
             {
-                out.push_str(&input[i..prefix_end]);
-                out.push_str(REDACTED);
-                i = seg_end;
-                continue;
+                if !seg.is_empty()
+                    && !seg.eq_ignore_ascii_case("public")
+                    && !seg.eq_ignore_ascii_case("default")
+                {
+                    out.push_str(prefix);
+                    out.push_str(REDACTED);
+                    i = seg_end;
+                    continue;
+                }
             }
         }
 
@@ -510,24 +514,25 @@ pub fn redact_user_paths(input: &str) -> String {
         if prev_is_boundary && bytes[i] == b'/' {
             let mut matched = false;
             for marker in ["/Users/", "/home/"] {
-                if input[i..].starts_with(marker) {
+                if input.get(i..).is_some_and(|rest| rest.starts_with(marker)) {
                     let prefix_end = i + marker.len();
                     let mut seg_end = prefix_end;
                     while seg_end < bytes.len()
                         && !matches!(
                             bytes[seg_end],
-                            b'\\' | b'/' | b'"' | b'\'' | b' ' | b'\t' | b'\r' | b'\n'
+                            b'\\' | b'/' | b'"' | b'\'' | b' ' | b'\t' | b'\r' | b'\n' | b'\0'
                         )
                     {
                         seg_end += 1;
                     }
-                    let seg = &input[prefix_end..seg_end];
-                    if !seg.is_empty() && !seg.eq_ignore_ascii_case("shared") {
-                        out.push_str(marker);
-                        out.push_str(REDACTED);
-                        i = seg_end;
-                        matched = true;
-                        break;
+                    if let Some(seg) = input.get(prefix_end..seg_end) {
+                        if !seg.is_empty() && !seg.eq_ignore_ascii_case("shared") {
+                            out.push_str(marker);
+                            out.push_str(REDACTED);
+                            i = seg_end;
+                            matched = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -536,7 +541,9 @@ pub fn redact_user_paths(input: &str) -> String {
             }
         }
 
-        let ch = input[i..].chars().next().unwrap_or('\0');
+        let Some(ch) = input.get(i..).and_then(|s| s.chars().next()) else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -810,5 +817,85 @@ mod tests {
             "<REDACTED-INTERNAL-DOMAIN>"
         );
         assert_eq!(parsed["records"][0]["notes"], r"C:\مجلد\tool.exe");
+    }
+
+    #[test]
+    fn exports_strip_bidi_ansi_osc52_and_guard_pipe_and_smuggled_csv_formulas_without_mutating_store(
+    ) {
+        use crate::sanitize::has_unsafe_display_chars;
+
+        // Direct pipe `|` and BiDi/control-prefixed formula triggers are neutralized in CSV.
+        assert_eq!(sanitize_csv_cell("|calc.exe"), "'|calc.exe");
+        assert_eq!(sanitize_csv_cell("  |powershell"), "'  |powershell");
+        assert_eq!(sanitize_csv_cell("\u{202E}=CMD"), "'\u{202E}=CMD");
+
+        let store = Store::open_in_memory(Duration::from_secs(60)).unwrap();
+        let raw_key = "name:\u{202E}|evil.exe\u{202C}".to_string();
+        let raw_proc = "\x1b]52;c;cHduZWQ=\x07\u{202E}|evil.exe\u{202C}".to_string();
+        let raw_notes =
+            "note\r\n\x1b]8;;https://evil.example\x1b\\link\x1b]8;;\x1b\\\0\u{009B}31mRED"
+                .to_string();
+
+        let rule_id = store
+            .add_baseline_rule(&NewBaselineRule {
+                process_key: raw_key.clone(),
+                process_name: raw_proc.clone(),
+                protocol: Protocol::Tcp4,
+                remote_ip: Some("198.51.100.42".to_string()),
+                remote_domain: Some("safe.example\u{200F}".to_string()),
+                remote_port: Some(443),
+                source: BaselineSource::Manual,
+                notes: Some(raw_notes),
+                created_at: Utc::now(),
+            })
+            .unwrap();
+        assert!(rule_id > 0);
+
+        // Underlying SQLite baseline identifier MUST remain byte-exact for forensic matching.
+        let stored_rules = store.query_baseline_rules(&QueryFilter::default()).unwrap();
+        assert_eq!(stored_rules[0].process_key, raw_key);
+        assert_eq!(stored_rules[0].process_name, raw_proc);
+
+        // CSV export strips OSC 52/BiDi/ANSI/NUL AND then neutralizes the exposed leading `|`!
+        let mut csv_buf = Vec::new();
+        export_to_writer(
+            &store,
+            ExportDataset::Baseline,
+            ExportFormat::Csv,
+            &QueryFilter::default(),
+            &mut csv_buf,
+        )
+        .unwrap();
+        let csv_out = String::from_utf8(csv_buf).unwrap();
+        assert!(
+            csv_out.contains("'|evil.exe"),
+            "CSV must strip OSC52/BiDi and quote leading `|`: {csv_out}"
+        );
+        assert!(!csv_out.contains("cHduZWQ="));
+        assert!(!csv_out.contains("https://evil.example"));
+        assert!(!csv_out.contains('\x1b'));
+        assert!(!csv_out.contains('\u{202E}'));
+
+        // NDJSON (JSONL) and JSON exports strip BiDi/ANSI/OSC/C0/C1/NUL cleanly.
+        for fmt in [ExportFormat::Ndjson, ExportFormat::Json] {
+            let mut out_buf = Vec::new();
+            export_to_writer(
+                &store,
+                ExportDataset::Baseline,
+                fmt,
+                &QueryFilter::default(),
+                &mut out_buf,
+            )
+            .unwrap();
+            let text = String::from_utf8(out_buf).unwrap();
+            assert!(!text.contains("cHduZWQ="));
+            assert!(!text.contains("https://evil.example"));
+            for line in text.lines() {
+                assert!(
+                    !has_unsafe_display_chars(line),
+                    "exported {fmt} line contained unsafe control/BiDi char: {line:?}"
+                );
+            }
+        }
     }
 }

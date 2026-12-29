@@ -13,5 +13,6 @@ pub mod engine;
 pub mod export;
 pub mod model;
 pub mod platform;
+pub mod sanitize;
 pub mod store;
 pub mod tui;

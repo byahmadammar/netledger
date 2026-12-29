@@ -374,4 +374,41 @@ fn cli_baseline_trust_canonicalizes_ipv6_and_redact_survives_utf8_paths() {
         .expect("sync.exe tcp6 rule");
     assert_eq!(mapped_v6["remote_ip"], "::ffff:140.82.121.4");
     assert_eq!(mapped_v6["process_key"], r"c:\users\<REDACTED>\sync.exe");
+
+    // 4. Trust bracketed IPv6 literal (`[2001:4860:4860::8888]`) and BiDi/ANSI process name,
+    //    verifying CLI `baseline list` strips BiDi/ANSI and parses IPv6 rather than treating `[...]` as domain.
+    let trust_bracketed = Command::new(bin())
+        .args([
+            "--db",
+            db.to_str().unwrap(),
+            "baseline",
+            "trust",
+            "--process",
+            "dns_\u{202E}txt.exe\u{202C}\x1b]52;c;cHdu\x07",
+            "--remote",
+            "[2001:4860:4860::8888]",
+            "--port",
+            "53",
+            "--protocol",
+            "any",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        trust_bracketed.status.success(),
+        "bracketed IPv6 trust failed: {}",
+        String::from_utf8_lossy(&trust_bracketed.stderr)
+    );
+
+    let list_out = Command::new(bin())
+        .args(["--db", db.to_str().unwrap(), "baseline", "list"])
+        .output()
+        .unwrap();
+    assert!(list_out.status.success());
+    let list_stdout = String::from_utf8(list_out.stdout).unwrap();
+    assert!(list_stdout.contains("2001:4860:4860::8888"));
+    assert!(list_stdout.contains("dns_txt.exe"));
+    assert!(!list_stdout.contains('\u{202E}'));
+    assert!(!list_stdout.contains('\x1b'));
+    assert!(!list_stdout.contains("cHdu"));
 }

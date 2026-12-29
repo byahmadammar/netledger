@@ -15,6 +15,7 @@ use netledger::model::{
 };
 use netledger::platform::sim::{DemoCollector, DemoProcessInspector};
 use netledger::platform::{default_platform_providers, ConnectionCollector, ProcessInspector};
+use netledger::sanitize::{format_ip_port, parse_ip_allow_brackets, sanitize_display};
 use netledger::store::Store;
 use netledger::tui::run_tui;
 use std::io::{self, Write};
@@ -266,7 +267,10 @@ fn main() -> Result<()> {
                     "NetLedger v{} (strictly read-only)",
                     env!("CARGO_PKG_VERSION")
                 );
-                println!("Database       : {}", config.db_path.display());
+                println!(
+                    "Database       : {}",
+                    sanitize_display(&config.db_path.display().to_string())
+                );
                 println!("Mode           : {}", baseline_state.mode);
                 if let Some(ends) = baseline_state.learning_ends_at {
                     println!("Learning Until : {}", ends.to_rfc3339());
@@ -367,7 +371,7 @@ fn run_watch(engine: &mut Engine, args: &WatchArgs) -> Result<()> {
         println!(
             "NetLedger v{} watch mode — backend: {}",
             env!("CARGO_PKG_VERSION"),
-            engine.backend_name()
+            sanitize_display(engine.backend_name())
         );
     }
 
@@ -378,7 +382,8 @@ fn run_watch(engine: &mut Engine, args: &WatchArgs) -> Result<()> {
         if args.json {
             let mut new_alerts = Vec::new();
             for id in &report.new_alert_ids {
-                if let Some(alert) = engine.store().get_alert(*id)? {
+                if let Some(mut alert) = engine.store().get_alert(*id)? {
+                    sanitize_alert_fields(&mut alert);
                     new_alerts.push(alert);
                 }
             }
@@ -413,15 +418,14 @@ fn run_watch(engine: &mut Engine, args: &WatchArgs) -> Result<()> {
             for id in &report.new_alert_ids {
                 if let Some(alert) = engine.store().get_alert(*id)? {
                     println!(
-                        "  ALERT #{} [{}][{}] {} -> {}:{} ({}) — {}",
+                        "  ALERT #{} [{}][{}] {} -> {} ({}) — {}",
                         alert.id,
                         alert.severity.badge(),
                         alert.kind.label(),
-                        alert.process_name,
-                        alert.remote_ip,
-                        alert.remote_port,
+                        sanitize_display(&alert.process_name),
+                        format_ip_port(&alert.remote_ip, alert.remote_port),
                         alert.signature_status.short_badge(),
-                        alert.reason
+                        sanitize_display(&alert.reason)
                     );
                 }
             }
@@ -504,11 +508,30 @@ fn run_export(store: &Store, args: &ExportArgs) -> Result<()> {
             export_to_path_with_options(store, dataset, format, &filter, path, export_options)?;
         println!(
             "Exported {count} {dataset} record(s) as {format} to {}",
-            path.display()
+            sanitize_display(&path.display().to_string())
         );
     }
 
     Ok(())
+}
+
+fn sanitize_alert_fields(alert: &mut netledger::model::Alert) {
+    alert.process_key = sanitize_display(&alert.process_key);
+    alert.process_name = sanitize_display(&alert.process_name);
+    if let Some(ref mut exe) = alert.exe_path {
+        *exe = sanitize_display(exe);
+    }
+    if let Some(ref mut signer) = alert.signer {
+        *signer = sanitize_display(signer);
+    }
+    alert.remote_ip = sanitize_display(&alert.remote_ip);
+    if let Some(ref mut host) = alert.remote_hostname {
+        *host = sanitize_display(host);
+    }
+    if let Some(ref mut dom) = alert.remote_domain {
+        *dom = sanitize_display(dom);
+    }
+    alert.reason = sanitize_display(&alert.reason);
 }
 
 fn resolve_trust_protocols(protocol_arg: &str, parsed_ip: Option<IpAddr>) -> Result<Vec<Protocol>> {
@@ -561,13 +584,22 @@ fn run_baseline_cmd(store: &mut Store, action: BaselineCommand) -> Result<()> {
                 "ID", "PROCESS", "PROTO", "REMOTE IP", "DOMAIN", "PORT", "SOURCE", "MATCHES"
             );
             for r in rules {
+                let proc_clean = sanitize_display(&r.process_name);
+                let ip_clean = r
+                    .remote_ip
+                    .as_deref()
+                    .map_or_else(|| "*".to_string(), sanitize_display);
+                let dom_clean = r
+                    .remote_domain
+                    .as_deref()
+                    .map_or_else(|| "-".to_string(), sanitize_display);
                 println!(
                     "{:<6} {:<20} {:<6} {:<18} {:<26} {:<6} {:<18} {:<7}",
                     format!("#{}", r.id),
-                    r.process_name,
+                    proc_clean,
                     r.protocol,
-                    r.remote_ip.as_deref().unwrap_or("*"),
-                    r.remote_domain.as_deref().unwrap_or("-"),
+                    ip_clean,
+                    dom_clean,
                     r.remote_port
                         .map_or_else(|| "*".to_string(), |p| p.to_string()),
                     r.source,
@@ -605,7 +637,7 @@ fn run_baseline_cmd(store: &mut Store, action: BaselineCommand) -> Result<()> {
             protocol,
             notes,
         } => {
-            let parsed_ip = remote.trim().parse::<IpAddr>().ok();
+            let parsed_ip = parse_ip_allow_brackets(&remote);
             let protocols = resolve_trust_protocols(&protocol, parsed_ip)?;
             let is_path = process.contains(['\\', '/']);
             let (exe_opt, proc_name) = if is_path {
@@ -622,7 +654,10 @@ fn run_baseline_cmd(store: &mut Store, action: BaselineCommand) -> Result<()> {
             } else {
                 let dom = remote.trim().trim_end_matches('.').to_ascii_lowercase();
                 if !is_verified_dns_hostname(&dom) {
-                    bail!("invalid remote hostname or IP `{remote}`");
+                    bail!(
+                        "invalid remote hostname or IP `{}`",
+                        sanitize_display(&remote)
+                    );
                 }
                 Some(dom)
             };
@@ -706,8 +741,8 @@ fn run_alerts_cmd(store: &Store, action: AlertsCommand, scope: BaselineScope) ->
                     a.severity.badge(),
                     a.kind.label(),
                     a.status,
-                    a.process_name,
-                    format!("{}:{}", a.remote_ip, a.remote_port),
+                    sanitize_display(&a.process_name),
+                    format_ip_port(&a.remote_ip, a.remote_port),
                     a.signature_status.short_badge(),
                     a.occurrence_count
                 );
@@ -741,7 +776,7 @@ fn run_alerts_cmd(store: &Store, action: AlertsCommand, scope: BaselineScope) ->
 fn parse_opt_ts(val: Option<&str>) -> Result<Option<DateTime<Utc>>> {
     val.map(|s| {
         DateTime::parse_from_rfc3339(s)
-            .with_context(|| format!("invalid RFC 3339 timestamp `{s}`"))
+            .with_context(|| format!("invalid RFC 3339 timestamp `{}`", sanitize_display(s)))
             .map(|dt| dt.with_timezone(&Utc))
     })
     .transpose()

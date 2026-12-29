@@ -2,7 +2,11 @@
 
 use crate::engine::{LiveConnection, PollReport};
 use crate::export::{ExportDataset, ExportFormat};
-use crate::model::{Alert, BaselineRule, LedgerStats, OperatingMode, ProcessRecord, QueryFilter};
+use crate::model::{
+    Alert, AlertStatus, BaselineRule, BaselineSource, LedgerStats, OperatingMode, ProcessRecord,
+    QueryFilter,
+};
+use crate::sanitize::{format_addr_port, format_ip_port, is_bidi_control, sanitize_display};
 use crate::store::{Store, StoreResult};
 use chrono::{DateTime, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -54,6 +58,102 @@ impl Tab {
             Self::Alerts => ExportDataset::Alerts,
             Self::Processes => ExportDataset::Processes,
             Self::Baseline => ExportDataset::Baseline,
+        }
+    }
+}
+
+/// Quick semantic filter toggle cycled via `f` / `F`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QuickFilter {
+    #[default]
+    All,
+    Untrusted,
+    New,
+    Baseline,
+}
+
+impl QuickFilter {
+    pub const ALL: [Self; 4] = [Self::All, Self::Untrusted, Self::New, Self::Baseline];
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::All => Self::Untrusted,
+            Self::Untrusted => Self::New,
+            Self::New => Self::Baseline,
+            Self::Baseline => Self::All,
+        }
+    }
+
+    #[must_use]
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::All => Self::Baseline,
+            Self::Untrusted => Self::All,
+            Self::New => Self::Untrusted,
+            Self::Baseline => Self::New,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Untrusted => "Untrusted",
+            Self::New => "New/Alert",
+            Self::Baseline => "Baselined",
+        }
+    }
+}
+
+/// Table sort order cycled via `s` / `S`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortMode {
+    #[default]
+    Anomaly,
+    Process,
+    Endpoint,
+    Activity,
+    Recent,
+}
+
+impl SortMode {
+    pub const ALL: [Self; 5] = [
+        Self::Anomaly,
+        Self::Process,
+        Self::Endpoint,
+        Self::Activity,
+        Self::Recent,
+    ];
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Anomaly => Self::Process,
+            Self::Process => Self::Endpoint,
+            Self::Endpoint => Self::Activity,
+            Self::Activity => Self::Recent,
+            Self::Recent => Self::Anomaly,
+        }
+    }
+
+    #[must_use]
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Anomaly => Self::Recent,
+            Self::Process => Self::Anomaly,
+            Self::Endpoint => Self::Process,
+            Self::Activity => Self::Endpoint,
+            Self::Recent => Self::Activity,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Anomaly => "Anomaly↓",
+            Self::Process => "Process↑",
+            Self::Endpoint => "Endpoint↑",
+            Self::Activity => "Hits↓",
+            Self::Recent => "Recent↓",
         }
     }
 }
@@ -118,8 +218,13 @@ pub struct TuiApp {
     pub paused: bool,
     pub search_mode: bool,
     pub search_query: String,
+    pub quick_filter: QuickFilter,
+    pub sort_mode: SortMode,
+    pub show_inspector: bool,
+    pub inspector_scroll: u16,
     pub show_detail: bool,
     pub show_help: bool,
+    pub modal_scroll: u16,
     pub status_message: Option<String>,
     pub last_poll_at: Option<DateTime<Utc>>,
     pub should_quit: bool,
@@ -129,7 +234,7 @@ impl TuiApp {
     pub fn new(backend_name: impl Into<String>, stats: LedgerStats) -> Self {
         Self {
             active_tab: Tab::Live,
-            backend_name: backend_name.into(),
+            backend_name: sanitize_display(&backend_name.into()),
             live_connections: Vec::new(),
             alerts: Vec::new(),
             processes: Vec::new(),
@@ -139,8 +244,13 @@ impl TuiApp {
             paused: false,
             search_mode: false,
             search_query: String::new(),
+            quick_filter: QuickFilter::All,
+            sort_mode: SortMode::Anomaly,
+            show_inspector: true,
+            inspector_scroll: 0,
             show_detail: false,
             show_help: false,
+            modal_scroll: 0,
             status_message: None,
             last_poll_at: None,
             should_quit: false,
@@ -189,110 +299,332 @@ impl TuiApp {
     }
 
     pub fn set_status(&mut self, msg: impl Into<String>) {
-        self.status_message = Some(msg.into());
+        self.status_message = Some(sanitize_display(&msg.into()));
     }
 
-    /// Returns filtered indices of `live_connections` matching `search_query`.
+    /// Returns filtered and sorted indices of `live_connections`.
     pub fn filtered_live_indices(&self) -> Vec<usize> {
-        let q = self.search_query.trim().to_ascii_lowercase();
-        self.live_connections
+        let q = self.search_query.trim().to_lowercase();
+        let mut indices: Vec<usize> = self
+            .live_connections
             .iter()
             .enumerate()
             .filter(|(_, c)| {
+                let o = &c.observation;
+                let passes_quick = match self.quick_filter {
+                    QuickFilter::All => true,
+                    QuickFilter::Untrusted => !o.signature_status.is_trusted(),
+                    QuickFilter::New => !c.is_baselined || c.has_alert,
+                    QuickFilter::Baseline => c.is_baselined,
+                };
+                if !passes_quick {
+                    return false;
+                }
                 if q.is_empty() {
                     return true;
                 }
-                let o = &c.observation;
-                o.process_name.to_ascii_lowercase().contains(&q)
+                o.process_name.to_lowercase().contains(&q)
                     || o.exe_path
                         .as_deref()
-                        .is_some_and(|p| p.to_ascii_lowercase().contains(&q))
-                    || o.remote_ip.to_string().to_ascii_lowercase().contains(&q)
+                        .is_some_and(|p| p.to_lowercase().contains(&q))
+                    || o.signer
+                        .as_deref()
+                        .is_some_and(|s| s.to_lowercase().contains(&q))
+                    || o.remote_ip.to_string().to_lowercase().contains(&q)
+                    || format_addr_port(o.remote_ip, o.remote_port)
+                        .to_lowercase()
+                        .contains(&q)
                     || o.remote_hostname
                         .as_deref()
-                        .is_some_and(|h| h.to_ascii_lowercase().contains(&q))
+                        .is_some_and(|h| h.to_lowercase().contains(&q))
+                    || o.remote_domain
+                        .as_deref()
+                        .is_some_and(|d| d.to_lowercase().contains(&q))
                     || o.remote_port.to_string().contains(&q)
+                    || o.protocol.as_str().contains(&q)
                     || o.signature_status
                         .short_badge()
                         .to_ascii_lowercase()
                         .contains(&q)
             })
             .map(|(i, _)| i)
-            .collect()
+            .collect();
+
+        match self.sort_mode {
+            SortMode::Anomaly => {}
+            SortMode::Process => indices.sort_by(|&a, &b| {
+                let ca = &self.live_connections[a].observation;
+                let cb = &self.live_connections[b].observation;
+                ca.process_name
+                    .to_lowercase()
+                    .cmp(&cb.process_name.to_lowercase())
+                    .then_with(|| ca.pid.cmp(&cb.pid))
+                    .then_with(|| ca.remote_port.cmp(&cb.remote_port))
+            }),
+            SortMode::Endpoint => indices.sort_by(|&a, &b| {
+                let ca = &self.live_connections[a].observation;
+                let cb = &self.live_connections[b].observation;
+                let ea = ca
+                    .remote_hostname
+                    .as_deref()
+                    .or(ca.remote_domain.as_deref())
+                    .map_or_else(|| ca.remote_ip.to_string(), str::to_lowercase);
+                let eb = cb
+                    .remote_hostname
+                    .as_deref()
+                    .or(cb.remote_domain.as_deref())
+                    .map_or_else(|| cb.remote_ip.to_string(), str::to_lowercase);
+                ea.cmp(&eb)
+                    .then_with(|| ca.remote_port.cmp(&cb.remote_port))
+                    .then_with(|| ca.process_name.cmp(&cb.process_name))
+            }),
+            SortMode::Activity => indices.sort_by(|&a, &b| {
+                let ca = &self.live_connections[a];
+                let cb = &self.live_connections[b];
+                cb.poll_hits.cmp(&ca.poll_hits).then_with(|| {
+                    ca.observation
+                        .process_name
+                        .cmp(&cb.observation.process_name)
+                })
+            }),
+            SortMode::Recent => indices.sort_by(|&a, &b| {
+                let ca = &self.live_connections[a];
+                let cb = &self.live_connections[b];
+                cb.observation
+                    .observed_at
+                    .cmp(&ca.observation.observed_at)
+                    .then_with(|| cb.first_seen_in_session.cmp(&ca.first_seen_in_session))
+            }),
+        }
+
+        indices
     }
 
-    /// Returns filtered indices of `alerts` matching `search_query`.
+    /// Returns filtered and sorted indices of `alerts`.
     pub fn filtered_alert_indices(&self) -> Vec<usize> {
-        let q = self.search_query.trim().to_ascii_lowercase();
-        self.alerts
+        let q = self.search_query.trim().to_lowercase();
+        let mut indices: Vec<usize> = self
+            .alerts
             .iter()
             .enumerate()
             .filter(|(_, a)| {
+                let passes_quick = match self.quick_filter {
+                    QuickFilter::All => true,
+                    QuickFilter::Untrusted => !a.signature_status.is_trusted(),
+                    QuickFilter::New => a.status == AlertStatus::Open,
+                    QuickFilter::Baseline => a.status == AlertStatus::Trusted,
+                };
+                if !passes_quick {
+                    return false;
+                }
                 if q.is_empty() {
                     return true;
                 }
-                a.process_name.to_ascii_lowercase().contains(&q)
-                    || a.remote_ip.to_ascii_lowercase().contains(&q)
+                a.process_name.to_lowercase().contains(&q)
+                    || a.remote_ip.to_lowercase().contains(&q)
+                    || format_ip_port(&a.remote_ip, a.remote_port)
+                        .to_lowercase()
+                        .contains(&q)
                     || a.remote_hostname
                         .as_deref()
-                        .is_some_and(|h| h.to_ascii_lowercase().contains(&q))
-                    || a.reason.to_ascii_lowercase().contains(&q)
+                        .is_some_and(|h| h.to_lowercase().contains(&q))
+                    || a.reason.to_lowercase().contains(&q)
                     || a.kind.as_str().contains(&q)
                     || a.status.as_str().contains(&q)
                     || a.severity.as_str().contains(&q)
             })
             .map(|(i, _)| i)
-            .collect()
+            .collect();
+
+        match self.sort_mode {
+            SortMode::Anomaly => {}
+            SortMode::Process => indices.sort_by(|&a, &b| {
+                let aa = &self.alerts[a];
+                let ab = &self.alerts[b];
+                aa.process_name
+                    .to_lowercase()
+                    .cmp(&ab.process_name.to_lowercase())
+                    .then_with(|| ab.id.cmp(&aa.id))
+            }),
+            SortMode::Endpoint => indices.sort_by(|&a, &b| {
+                let aa = &self.alerts[a];
+                let ab = &self.alerts[b];
+                aa.remote_ip
+                    .cmp(&ab.remote_ip)
+                    .then_with(|| aa.remote_port.cmp(&ab.remote_port))
+            }),
+            SortMode::Activity => indices.sort_by(|&a, &b| {
+                self.alerts[b]
+                    .occurrence_count
+                    .cmp(&self.alerts[a].occurrence_count)
+                    .then_with(|| self.alerts[b].id.cmp(&self.alerts[a].id))
+            }),
+            SortMode::Recent => indices.sort_by(|&a, &b| {
+                self.alerts[b]
+                    .last_seen_at
+                    .cmp(&self.alerts[a].last_seen_at)
+                    .then_with(|| self.alerts[b].id.cmp(&self.alerts[a].id))
+            }),
+        }
+
+        indices
     }
 
-    /// Returns filtered indices of `processes` matching `search_query`.
+    /// Returns filtered and sorted indices of `processes`.
     pub fn filtered_process_indices(&self) -> Vec<usize> {
-        let q = self.search_query.trim().to_ascii_lowercase();
-        self.processes
+        let q = self.search_query.trim().to_lowercase();
+        let mut indices: Vec<usize> = self
+            .processes
             .iter()
             .enumerate()
             .filter(|(_, p)| {
+                let passes_quick = match self.quick_filter {
+                    QuickFilter::All => true,
+                    QuickFilter::Untrusted => !p.signature_status.is_trusted(),
+                    QuickFilter::New => !p.baselined || p.open_alerts > 0,
+                    QuickFilter::Baseline => p.baselined,
+                };
+                if !passes_quick {
+                    return false;
+                }
                 if q.is_empty() {
                     return true;
                 }
-                p.process_name.to_ascii_lowercase().contains(&q)
+                p.process_name.to_lowercase().contains(&q)
                     || p.exe_path
                         .as_deref()
-                        .is_some_and(|path| path.to_ascii_lowercase().contains(&q))
+                        .is_some_and(|path| path.to_lowercase().contains(&q))
                     || p.signer
                         .as_deref()
-                        .is_some_and(|s| s.to_ascii_lowercase().contains(&q))
+                        .is_some_and(|s| s.to_lowercase().contains(&q))
                     || p.signature_status
                         .short_badge()
                         .to_ascii_lowercase()
                         .contains(&q)
             })
             .map(|(i, _)| i)
-            .collect()
+            .collect();
+
+        match self.sort_mode {
+            SortMode::Anomaly => {}
+            SortMode::Process => indices.sort_by(|&a, &b| {
+                self.processes[a]
+                    .process_name
+                    .to_lowercase()
+                    .cmp(&self.processes[b].process_name.to_lowercase())
+            }),
+            SortMode::Endpoint => indices.sort_by(|&a, &b| {
+                self.processes[b]
+                    .unique_destinations
+                    .cmp(&self.processes[a].unique_destinations)
+                    .then_with(|| {
+                        self.processes[a]
+                            .process_name
+                            .cmp(&self.processes[b].process_name)
+                    })
+            }),
+            SortMode::Activity => indices.sort_by(|&a, &b| {
+                self.processes[b]
+                    .total_connections
+                    .cmp(&self.processes[a].total_connections)
+                    .then_with(|| {
+                        self.processes[a]
+                            .process_name
+                            .cmp(&self.processes[b].process_name)
+                    })
+            }),
+            SortMode::Recent => indices.sort_by(|&a, &b| {
+                self.processes[b]
+                    .last_seen_at
+                    .cmp(&self.processes[a].last_seen_at)
+            }),
+        }
+
+        indices
     }
 
-    /// Returns filtered indices of `baseline_rules` matching `search_query`.
+    /// Returns filtered and sorted indices of `baseline_rules`.
     pub fn filtered_baseline_indices(&self) -> Vec<usize> {
-        let q = self.search_query.trim().to_ascii_lowercase();
-        self.baseline_rules
+        let q = self.search_query.trim().to_lowercase();
+        let mut indices: Vec<usize> = self
+            .baseline_rules
             .iter()
             .enumerate()
             .filter(|(_, r)| {
+                let passes_quick = match self.quick_filter {
+                    QuickFilter::All => true,
+                    QuickFilter::Untrusted => self
+                        .processes
+                        .iter()
+                        .find(|p| p.process_key == r.process_key)
+                        .is_some_and(|p| !p.signature_status.is_trusted()),
+                    QuickFilter::New => {
+                        r.source == BaselineSource::PromotedFromAlert || r.match_count <= 1
+                    }
+                    QuickFilter::Baseline => {
+                        matches!(r.source, BaselineSource::Learned | BaselineSource::Manual)
+                    }
+                };
+                if !passes_quick {
+                    return false;
+                }
                 if q.is_empty() {
                     return true;
                 }
-                r.process_name.to_ascii_lowercase().contains(&q)
+                r.process_name.to_lowercase().contains(&q)
                     || r.remote_ip
                         .as_deref()
-                        .is_some_and(|ip| ip.to_ascii_lowercase().contains(&q))
+                        .is_some_and(|ip| ip.to_lowercase().contains(&q))
                     || r.remote_domain
                         .as_deref()
-                        .is_some_and(|d| d.to_ascii_lowercase().contains(&q))
+                        .is_some_and(|d| d.to_lowercase().contains(&q))
                     || r.remote_port.is_some_and(|p| p.to_string().contains(&q))
                     || r.source.as_str().contains(&q)
             })
             .map(|(i, _)| i)
-            .collect()
+            .collect();
+
+        match self.sort_mode {
+            SortMode::Anomaly => {}
+            SortMode::Process => indices.sort_by(|&a, &b| {
+                self.baseline_rules[a]
+                    .process_name
+                    .to_lowercase()
+                    .cmp(&self.baseline_rules[b].process_name.to_lowercase())
+                    .then_with(|| self.baseline_rules[a].id.cmp(&self.baseline_rules[b].id))
+            }),
+            SortMode::Endpoint => indices.sort_by(|&a, &b| {
+                let ra = &self.baseline_rules[a];
+                let rb = &self.baseline_rules[b];
+                let ea = ra
+                    .remote_domain
+                    .as_deref()
+                    .or(ra.remote_ip.as_deref())
+                    .unwrap_or("");
+                let eb = rb
+                    .remote_domain
+                    .as_deref()
+                    .or(rb.remote_ip.as_deref())
+                    .unwrap_or("");
+                ea.cmp(eb).then_with(|| ra.remote_port.cmp(&rb.remote_port))
+            }),
+            SortMode::Activity => indices.sort_by(|&a, &b| {
+                self.baseline_rules[b]
+                    .match_count
+                    .cmp(&self.baseline_rules[a].match_count)
+            }),
+            SortMode::Recent => indices.sort_by(|&a, &b| {
+                let ta = self.baseline_rules[a]
+                    .last_matched_at
+                    .unwrap_or(self.baseline_rules[a].created_at);
+                let tb = self.baseline_rules[b]
+                    .last_matched_at
+                    .unwrap_or(self.baseline_rules[b].created_at);
+                tb.cmp(&ta)
+            }),
+        }
+
+        indices
     }
 
     pub fn current_tab_len(&self) -> usize {
@@ -350,29 +682,47 @@ impl TuiApp {
 
     /// Processes a single keyboard event and returns any side-effect action to perform.
     pub fn handle_key(&mut self, key: KeyEvent) -> AppAction {
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('c' | 'C'))
+        {
             self.should_quit = true;
             return AppAction::Quit;
         }
 
-        // Search input mode captures printable characters.
+        // Search input mode captures printable characters cleanly while blocking control/BiDi bytes.
         if self.search_mode {
             match key.code {
                 KeyCode::Esc => {
                     self.search_mode = false;
                     self.search_query.clear();
+                    self.inspector_scroll = 0;
                     self.clamp_selections();
                 }
                 KeyCode::Enter => {
                     self.search_mode = false;
+                    self.inspector_scroll = 0;
                     self.clamp_selections();
                 }
                 KeyCode::Backspace => {
                     self.search_query.pop();
+                    self.inspector_scroll = 0;
                     self.clamp_selections();
                 }
-                KeyCode::Char(c) => {
+                KeyCode::Char('u' | 'U') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.search_query.clear();
+                    self.inspector_scroll = 0;
+                    self.clamp_selections();
+                }
+                KeyCode::Char(c)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                        && !c.is_control()
+                        && !is_bidi_control(c)
+                        && c != '\u{FEFF}' =>
+                {
                     self.search_query.push(c);
+                    self.inspector_scroll = 0;
                     self.clamp_selections();
                 }
                 _ => {}
@@ -380,21 +730,41 @@ impl TuiApp {
             return AppAction::None;
         }
 
-        // Dismiss modal overlays first.
-        if self.show_help {
-            if matches!(
-                key.code,
-                KeyCode::Esc | KeyCode::Char('?' | 'q') | KeyCode::Enter
-            ) {
-                self.show_help = false;
+        // Modal overlays (Help / Full Detail) support scrolling and dismissal.
+        if self.show_help || self.show_detail {
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {
+                    if self.show_help {
+                        self.show_help = false;
+                    } else {
+                        self.show_detail = false;
+                    }
+                    self.modal_scroll = 0;
+                }
+                KeyCode::Char('?') if self.show_help => {
+                    self.show_help = false;
+                    self.modal_scroll = 0;
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.modal_scroll = self.modal_scroll.saturating_add(1);
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.modal_scroll = self.modal_scroll.saturating_sub(1);
+                }
+                KeyCode::PageDown => {
+                    self.modal_scroll = self.modal_scroll.saturating_add(8);
+                }
+                KeyCode::PageUp => {
+                    self.modal_scroll = self.modal_scroll.saturating_sub(8);
+                }
+                KeyCode::Home | KeyCode::Char('g') => {
+                    self.modal_scroll = 0;
+                }
+                KeyCode::End | KeyCode::Char('G') => {
+                    self.modal_scroll = 64;
+                }
+                _ => {}
             }
-            return AppAction::None;
-        }
-
-        if self.show_detail
-            && matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q'))
-        {
-            self.show_detail = false;
             return AppAction::None;
         }
 
@@ -403,50 +773,104 @@ impl TuiApp {
                 self.should_quit = true;
                 AppAction::Quit
             }
+            KeyCode::Esc => {
+                if !self.search_query.is_empty() || self.quick_filter != QuickFilter::All {
+                    self.search_query.clear();
+                    self.quick_filter = QuickFilter::All;
+                    self.inspector_scroll = 0;
+                    self.clamp_selections();
+                    self.set_status("Filter cleared");
+                    AppAction::None
+                } else {
+                    self.should_quit = true;
+                    AppAction::Quit
+                }
+            }
             KeyCode::Char('?') => {
                 self.show_help = true;
+                self.modal_scroll = 0;
                 AppAction::None
             }
             KeyCode::Char('/') => {
                 self.search_mode = true;
                 AppAction::None
             }
-            KeyCode::Esc => {
-                if !self.search_query.is_empty() {
-                    self.search_query.clear();
-                    self.clamp_selections();
-                    self.set_status("Filter cleared");
-                }
+            KeyCode::Char('f') => {
+                self.quick_filter = self.quick_filter.next();
+                self.inspector_scroll = 0;
+                self.clamp_selections();
+                self.set_status(format!("Quick filter: {}", self.quick_filter.label()));
+                AppAction::None
+            }
+            KeyCode::Char('F') => {
+                self.quick_filter = self.quick_filter.prev();
+                self.inspector_scroll = 0;
+                self.clamp_selections();
+                self.set_status(format!("Quick filter: {}", self.quick_filter.label()));
+                AppAction::None
+            }
+            KeyCode::Char('c' | '0') => {
+                self.search_query.clear();
+                self.quick_filter = QuickFilter::All;
+                self.inspector_scroll = 0;
+                self.clamp_selections();
+                self.set_status("All filters reset");
+                AppAction::None
+            }
+            KeyCode::Char('s') => {
+                self.sort_mode = self.sort_mode.next();
+                self.inspector_scroll = 0;
+                self.clamp_selections();
+                self.set_status(format!("Sort order: {}", self.sort_mode.label()));
+                AppAction::None
+            }
+            KeyCode::Char('S') => {
+                self.sort_mode = self.sort_mode.prev();
+                self.inspector_scroll = 0;
+                self.clamp_selections();
+                self.set_status(format!("Sort order: {}", self.sort_mode.label()));
+                AppAction::None
+            }
+            KeyCode::Char('i') => {
+                self.show_inspector = !self.show_inspector;
+                self.inspector_scroll = 0;
+                self.set_status(if self.show_inspector {
+                    "Live inspector pane enabled"
+                } else {
+                    "Live inspector pane hidden (full-width table)"
+                });
+                AppAction::None
+            }
+            KeyCode::Char('J') => {
+                self.inspector_scroll = self.inspector_scroll.saturating_add(1);
+                AppAction::None
+            }
+            KeyCode::Char('K') => {
+                self.inspector_scroll = self.inspector_scroll.saturating_sub(1);
                 AppAction::None
             }
             KeyCode::Char('1') => {
-                self.active_tab = Tab::Live;
-                self.show_detail = false;
+                self.switch_tab(Tab::Live);
                 AppAction::None
             }
             KeyCode::Char('2') => {
-                self.active_tab = Tab::Alerts;
-                self.show_detail = false;
+                self.switch_tab(Tab::Alerts);
                 AppAction::None
             }
             KeyCode::Char('3') => {
-                self.active_tab = Tab::Processes;
-                self.show_detail = false;
+                self.switch_tab(Tab::Processes);
                 AppAction::None
             }
             KeyCode::Char('4') => {
-                self.active_tab = Tab::Baseline;
-                self.show_detail = false;
+                self.switch_tab(Tab::Baseline);
                 AppAction::None
             }
             KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
-                self.active_tab = self.active_tab.next();
-                self.show_detail = false;
+                self.switch_tab(self.active_tab.next());
                 AppAction::None
             }
             KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
-                self.active_tab = self.active_tab.prev();
-                self.show_detail = false;
+                self.switch_tab(self.active_tab.prev());
                 AppAction::None
             }
             KeyCode::Down | KeyCode::Char('j') => {
@@ -467,20 +891,23 @@ impl TuiApp {
             }
             KeyCode::Home | KeyCode::Char('g') => {
                 self.selected[self.active_tab.index()] = 0;
+                self.inspector_scroll = 0;
                 AppAction::None
             }
             KeyCode::End | KeyCode::Char('G') => {
                 let len = self.current_tab_len();
                 self.selected[self.active_tab.index()] = len.saturating_sub(1);
+                self.inspector_scroll = 0;
                 AppAction::None
             }
             KeyCode::Enter => {
                 if self.current_tab_len() > 0 {
                     self.show_detail = !self.show_detail;
+                    self.modal_scroll = 0;
                 }
                 AppAction::None
             }
-            KeyCode::Char(' ') => {
+            KeyCode::Char(' ' | 'p') => {
                 self.paused = !self.paused;
                 self.set_status(if self.paused {
                     "Polling paused (press Space to resume)"
@@ -520,7 +947,7 @@ impl TuiApp {
                 }
                 _ => AppAction::None,
             },
-            KeyCode::Char('x') => {
+            KeyCode::Char('x') | KeyCode::Delete => {
                 if self.active_tab == Tab::Baseline {
                     if let Some(rule) = self.selected_baseline_rule() {
                         return AppAction::DeleteBaselineRule(rule.id);
@@ -540,8 +967,16 @@ impl TuiApp {
         }
     }
 
+    fn switch_tab(&mut self, next_tab: Tab) {
+        self.active_tab = next_tab;
+        self.show_detail = false;
+        self.inspector_scroll = 0;
+        self.clamp_selections();
+    }
+
     fn move_selection(&mut self, delta: isize) {
         let len = self.current_tab_len();
+        self.inspector_scroll = 0;
         if len == 0 {
             self.selected[self.active_tab.index()] = 0;
             return;
