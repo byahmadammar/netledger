@@ -440,11 +440,7 @@ fn render_header_compact(frame: &mut Frame<'_>, app: &TuiApp, area: Rect, pal: &
 }
 
 fn render_tabs_and_search(frame: &mut Frame<'_>, app: &TuiApp, area: Rect, pal: &Palette) {
-    let chunks = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
-        .split(area);
-
+    let live_count = app.filtered_live_indices().len();
     let alerts_shown = app.filtered_alert_indices().len();
     let alerts_count_label = if app.search_query.trim().is_empty()
         && app.quick_filter == QuickFilter::All
@@ -473,18 +469,61 @@ fn render_tabs_and_search(frame: &mut Frame<'_>, app: &TuiApp, area: Rect, pal: 
         rules_shown.to_string()
     };
 
-    let titles = vec![
-        Line::from(format!(
-            " [1] Live ({}) ",
-            app.filtered_live_indices().len()
-        )),
-        Line::from(format!(
+    let full_tabs = [
+        format!(" [1] Live ({live_count}) "),
+        format!(
             " [2] Alerts ({}/{alerts_count_label}) ",
             app.stats.open_alerts
-        )),
-        Line::from(format!(" [3] Processes ({procs_label}) ")),
-        Line::from(format!(" [4] Baseline ({rules_label}) ")),
+        ),
+        format!(" [3] Processes ({procs_label}) "),
+        format!(" [4] Baseline ({rules_label}) "),
     ];
+    let med_tabs = [
+        format!(" [1] Live({live_count}) "),
+        format!(
+            " [2] Alerts({}/{alerts_count_label}) ",
+            app.stats.open_alerts
+        ),
+        format!(" [3] Procs({procs_label}) "),
+        format!(" [4] Base({rules_label}) "),
+    ];
+    let tight_tabs = [
+        format!("[1]Live({live_count})"),
+        format!("[2]Alerts({})", app.stats.open_alerts),
+        format!("[3]Procs({procs_shown})"),
+        format!("[4]Base({rules_shown})"),
+    ];
+
+    let tabs_width_of =
+        |arr: &[String; 4]| -> usize { arr.iter().map(|s| s.chars().count()).sum::<usize>() + 3 };
+    let full_w = tabs_width_of(&full_tabs);
+    let med_w = tabs_width_of(&med_tabs);
+    let tight_w = tabs_width_of(&tight_tabs);
+
+    // Reserve at least 36 cols for Filter & Sort (`inner_w >= 34`, enough for `/..` + `f:Untrusted` + `s:Endpoint↑`).
+    let max_left = usize::from(area.width).saturating_sub(36);
+    let desired_left = if full_w + 2 <= max_left {
+        (full_w + 4).min(max_left)
+    } else if med_w + 2 <= max_left {
+        (med_w + 2).min(max_left)
+    } else {
+        (tight_w + 2).max(48).min(max_left)
+    };
+
+    let chunks = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Length(desired_left as u16), Constraint::Min(30)])
+        .split(area);
+
+    let tabs_inner_w = usize::from(chunks[0].width.saturating_sub(2));
+    let chosen_tabs = if full_w <= tabs_inner_w {
+        full_tabs
+    } else if med_w <= tabs_inner_w {
+        med_tabs
+    } else {
+        tight_tabs
+    };
+    let titles: Vec<Line<'_>> = chosen_tabs.into_iter().map(Line::from).collect();
 
     let tabs_block = pal.block(
         Line::from(Span::styled(
@@ -496,6 +535,7 @@ fn render_tabs_and_search(frame: &mut Frame<'_>, app: &TuiApp, area: Rect, pal: 
     );
     let tabs = Tabs::new(titles)
         .block(tabs_block)
+        .padding("", "")
         .select(app.active_tab.index())
         .divider(Span::styled("│", Style::default().fg(pal.border)))
         .style(Style::default().fg(pal.ink_secondary))
@@ -524,42 +564,54 @@ fn render_tabs_and_search(frame: &mut Frame<'_>, app: &TuiApp, area: Rect, pal: 
             .add_modifier(Modifier::BOLD)
     };
 
-    let right_meta = format!(
-        " │ f:{} │ s:{}",
-        app.quick_filter.label(),
-        app.sort_mode.label()
-    );
-    let search_avail = inner_w
-        .saturating_sub(right_meta.chars().count() + 2)
-        .max(6);
+    let div = if inner_w >= 46 { "  │  " } else { " │ " };
+    let div_w = div.chars().count();
+    let right_w = div_w
+        + 2
+        + app.quick_filter.label().chars().count()
+        + div_w
+        + 2
+        + app.sort_mode.label().chars().count();
+    let search_budget = inner_w.saturating_sub(right_w);
 
     let mut search_spans = Vec::new();
     if app.search_mode {
-        let q_trunc = truncate_chars(&clean_query, search_avail.saturating_sub(2));
+        let prefix = if search_budget >= 4 { " /" } else { "/" };
+        let fixed = prefix.chars().count() + 1; // +1 for '█'
+        let q_trunc = truncate_chars(&clean_query, search_budget.saturating_sub(fixed));
         search_spans.push(Span::styled(
-            format!(" /{q_trunc}█"),
+            format!("{prefix}{q_trunc}█"),
             Style::default().fg(pal.ink).add_modifier(Modifier::BOLD),
         ));
     } else if !clean_query.is_empty() {
-        let q_trunc = truncate_chars(&clean_query, search_avail.saturating_sub(1));
+        let prefix = if search_budget >= 3 { " /" } else { "/" };
+        let fixed = prefix.chars().count();
+        let q_trunc = truncate_chars(&clean_query, search_budget.saturating_sub(fixed));
         search_spans.push(Span::styled(
-            format!(" /{q_trunc}"),
+            format!("{prefix}{q_trunc}"),
             Style::default()
                 .fg(pal.cobalt_soft)
                 .add_modifier(Modifier::BOLD),
         ));
     } else {
+        let prompt = if search_budget >= 9 {
+            " / Search"
+        } else if search_budget >= 6 {
+            " /Find"
+        } else {
+            "/Find"
+        };
         search_spans.push(Span::styled(
-            " / Search",
+            truncate_chars(prompt, search_budget),
             Style::default().fg(pal.ink_muted),
         ));
     }
 
     search_spans.extend([
-        Span::styled("  │  ", Style::default().fg(pal.border)),
+        Span::styled(div, Style::default().fg(pal.border)),
         Span::styled("f:", Style::default().fg(pal.ink_muted)),
         Span::styled(app.quick_filter.label(), filter_badge_style),
-        Span::styled("  │  ", Style::default().fg(pal.border)),
+        Span::styled(div, Style::default().fg(pal.border)),
         Span::styled("s:", Style::default().fg(pal.ink_muted)),
         Span::styled(app.sort_mode.label(), sort_badge_style),
     ]);
@@ -696,9 +748,10 @@ fn render_live_table(frame: &mut Frame<'_>, app: &TuiApp, area: Rect, pal: &Pale
 
     if area.width < 80 {
         // Compact 5-column layout for 60x18 and narrow viewports.
+        // Fixed overhead: 2 (borders) + 2 ("▸ ") + 4 (gaps) + (13+5+11+5 = 34) = 42.
         let header =
             Row::new(["Process", "PID", "Remote", "Trust", "Base"]).style(pal.header_row_style());
-        let remote_max = usize::from(area.width.saturating_sub(41)).max(12);
+        let remote_max = usize::from(area.width.saturating_sub(42)).max(8);
         let rows: Vec<Row<'_>> = indices
             .iter()
             .filter_map(|&idx| app.live_connections.get(idx))
@@ -738,8 +791,9 @@ fn render_live_table(frame: &mut Frame<'_>, app: &TuiApp, area: Rect, pal: &Pale
         return;
     }
 
-    if area.width >= 114 {
-        // Wide full-width 9-column layout when Inspector is hidden (`i`).
+    if area.width >= 121 {
+        // Wide full-width 10-column layout when Inspector is hidden (`i`).
+        // Fixed overhead: 2 (borders) + 2 ("▸ ") + 9 (gaps) + (16+6+5+23+11+11+5+5+8 = 90) = 103.
         let header = Row::new([
             Cell::from("Process"),
             Cell::from(Line::from("PID").alignment(Alignment::Right)),
@@ -755,7 +809,7 @@ fn render_live_table(frame: &mut Frame<'_>, app: &TuiApp, area: Rect, pal: &Pale
         .style(pal.header_row_style())
         .bottom_margin(1);
 
-        let host_max = usize::from(area.width.saturating_sub(92)).max(18);
+        let host_max = usize::from(area.width.saturating_sub(103)).max(18);
         let rows: Vec<Row<'_>> = indices
             .iter()
             .filter_map(|&idx| app.live_connections.get(idx))
@@ -809,8 +863,8 @@ fn render_live_table(frame: &mut Frame<'_>, app: &TuiApp, area: Rect, pal: &Pale
         return;
     }
 
-    // Standard balanced 8-column layout alongside the Live Inspector pane.
-    // Fixed overhead: 2 (borders) + 2 ("▸ ") + 7 (1-col gaps) + (15+5+5+10+5+4+8 = 52) = 63.
+    // Standard balanced 8-column layout alongside the Live Inspector pane (`80..120` cols).
+    // Fixed overhead: 2 (borders) + 2 ("▸ ") + 7 (gaps) + (15+5+5+11+5+4+8 = 53) = 64.
     let header = Row::new([
         Cell::from("Process"),
         Cell::from(Line::from("PID").alignment(Alignment::Right)),
@@ -824,7 +878,7 @@ fn render_live_table(frame: &mut Frame<'_>, app: &TuiApp, area: Rect, pal: &Pale
     .style(pal.header_row_style())
     .bottom_margin(1);
 
-    let endpoint_max = usize::from(area.width.saturating_sub(63)).max(16);
+    let endpoint_max = usize::from(area.width.saturating_sub(64)).max(16);
     let rows: Vec<Row<'_>> = indices
         .iter()
         .filter_map(|&idx| app.live_connections.get(idx))
@@ -861,7 +915,7 @@ fn render_live_table(frame: &mut Frame<'_>, app: &TuiApp, area: Rect, pal: &Pale
         Constraint::Length(5),
         Constraint::Length(5),
         Constraint::Min(16),
-        Constraint::Length(10),
+        Constraint::Length(11),
         Constraint::Length(5),
         Constraint::Length(4),
         Constraint::Length(8),
@@ -936,20 +990,27 @@ fn render_alerts_table(frame: &mut Frame<'_>, app: &TuiApp, area: Rect, pal: &Pa
     }
 
     if area.width < 80 {
+        // Compact 5-column layout (`60x18`, `100x30` split `67`).
+        // Fixed overhead: 2 (borders) + 2 ("▸ ") + 4 (gaps) + (5+5+12+12 = 34) = 42.
         let header =
             Row::new(["ID", "Sev", "Process", "Remote", "Status"]).style(pal.header_row_style());
+        let remote_max = usize::from(area.width.saturating_sub(42)).max(12);
         let rows: Vec<Row<'_>> = indices
             .iter()
             .filter_map(|&idx| app.alerts.get(idx))
             .map(|a| {
+                let ip_port = format_ip_port(&a.remote_ip, a.remote_port);
+                let remote = format_compact_endpoint(
+                    a.remote_hostname.as_deref(),
+                    &ip_port,
+                    a.remote_port,
+                    remote_max,
+                );
                 Row::new([
                     Cell::from(format!("#{}", a.id)),
                     Cell::from(a.severity.badge()).style(pal.severity_style(a.severity)),
-                    Cell::from(sanitize_and_truncate(&a.process_name, 13)),
-                    Cell::from(sanitize_and_truncate(
-                        &format_ip_port(&a.remote_ip, a.remote_port),
-                        18,
-                    )),
+                    Cell::from(sanitize_and_truncate(&a.process_name, 12)),
+                    Cell::from(remote),
                     Cell::from(a.status.as_str()).style(pal.alert_status_style(a.status)),
                 ])
             })
@@ -957,9 +1018,9 @@ fn render_alerts_table(frame: &mut Frame<'_>, app: &TuiApp, area: Rect, pal: &Pa
         let widths = [
             Constraint::Length(5),
             Constraint::Length(5),
-            Constraint::Length(13),
-            Constraint::Min(15),
-            Constraint::Length(10),
+            Constraint::Length(12),
+            Constraint::Min(14),
+            Constraint::Length(12),
         ];
         let table = Table::new(rows, widths)
             .header(header)
@@ -970,6 +1031,67 @@ fn render_alerts_table(frame: &mut Frame<'_>, app: &TuiApp, area: Rect, pal: &Pa
         return;
     }
 
+    if area.width < 104 {
+        // Balanced 7-column split layout (`88x24`, `120x36` split `80`, `136x36` split `91`).
+        // Fixed overhead: 2 (borders) + 2 ("▸ ") + 6 (gaps) + (4+6+11+12+13+11 = 57) = 67.
+        let header = Row::new([
+            Cell::from("ID"),
+            Cell::from("Sev"),
+            Cell::from("Kind"),
+            Cell::from("Status"),
+            Cell::from("Process"),
+            Cell::from("Destination"),
+            Cell::from("Trust"),
+        ])
+        .style(pal.header_row_style())
+        .bottom_margin(1);
+
+        let dest_max = usize::from(area.width.saturating_sub(67)).max(13);
+        let rows: Vec<Row<'_>> = indices
+            .iter()
+            .filter_map(|&idx| app.alerts.get(idx))
+            .map(|a| {
+                let ip_port = format_ip_port(&a.remote_ip, a.remote_port);
+                let dest = format_compact_endpoint(
+                    a.remote_hostname.as_deref(),
+                    &ip_port,
+                    a.remote_port,
+                    dest_max,
+                );
+                let (sig_lbl, sig_style) = pal.signature_badge(a.signature_status);
+                Row::new([
+                    Cell::from(format!("#{}", a.id)).style(Style::default().fg(pal.ink_secondary)),
+                    Cell::from(format!("● {}", a.severity.badge()))
+                        .style(pal.severity_style(a.severity)),
+                    Cell::from(a.kind.label()),
+                    Cell::from(a.status.as_str()).style(pal.alert_status_style(a.status)),
+                    Cell::from(sanitize_and_truncate(&a.process_name, 13)),
+                    Cell::from(dest),
+                    Cell::from(sig_lbl).style(sig_style),
+                ])
+            })
+            .collect();
+
+        let widths = [
+            Constraint::Length(4),
+            Constraint::Length(6),
+            Constraint::Length(11),
+            Constraint::Length(12),
+            Constraint::Length(13),
+            Constraint::Min(13),
+            Constraint::Length(11),
+        ];
+        let table = Table::new(rows, widths)
+            .header(header)
+            .block(block)
+            .row_highlight_style(pal.select_style())
+            .highlight_symbol("▸ ");
+        frame.render_stateful_widget(table, area, &mut state);
+        return;
+    }
+
+    // Wide 9-column full-width layout (`area.width >= 104`).
+    // Fixed overhead: 2 (borders) + 2 ("▸ ") + 8 (gaps) + (5+6+11+12+15+11+5+8 = 73) = 85.
     let header = Row::new([
         Cell::from("ID"),
         Cell::from("Sev"),
@@ -984,7 +1106,7 @@ fn render_alerts_table(frame: &mut Frame<'_>, app: &TuiApp, area: Rect, pal: &Pa
     .style(pal.header_row_style())
     .bottom_margin(1);
 
-    let dest_max = usize::from(area.width.saturating_sub(78)).max(16);
+    let dest_max = usize::from(area.width.saturating_sub(85)).max(18);
     let rows: Vec<Row<'_>> = indices
         .iter()
         .filter_map(|&idx| app.alerts.get(idx))
@@ -1016,11 +1138,11 @@ fn render_alerts_table(frame: &mut Frame<'_>, app: &TuiApp, area: Rect, pal: &Pa
 
     let widths = [
         Constraint::Length(5),
-        Constraint::Length(7),
+        Constraint::Length(6),
         Constraint::Length(11),
-        Constraint::Length(10),
+        Constraint::Length(12),
         Constraint::Length(15),
-        Constraint::Min(16),
+        Constraint::Min(18),
         Constraint::Length(11),
         Constraint::Length(5),
         Constraint::Length(8),
@@ -1055,8 +1177,11 @@ fn render_processes_table(frame: &mut Frame<'_>, app: &TuiApp, area: Rect, pal: 
     }
 
     if area.width < 80 {
+        // Compact 5-column layout (`60x18`, `100x30` split `67`).
+        // Fixed overhead: 2 (borders) + 2 ("▸ ") + 4 (gaps) + (13+11+4+6 = 34) = 42.
         let header =
             Row::new(["Process", "Trust", "Base", "Conns", "Path"]).style(pal.header_row_style());
+        let path_max = usize::from(area.width.saturating_sub(42)).max(12);
         let rows: Vec<Row<'_>> = indices
             .iter()
             .filter_map(|&idx| app.processes.get(idx))
@@ -1064,7 +1189,7 @@ fn render_processes_table(frame: &mut Frame<'_>, app: &TuiApp, area: Rect, pal: 
                 let (sig_lbl, sig_style) = pal.signature_badge(p.signature_status);
                 let path = p.exe_path.as_deref().unwrap_or("—");
                 Row::new([
-                    Cell::from(sanitize_and_truncate(&p.process_name, 14)),
+                    Cell::from(sanitize_and_truncate(&p.process_name, 13)),
                     Cell::from(sig_lbl).style(sig_style),
                     Cell::from(if p.baselined { "YES" } else { "NO" }).style(if p.baselined {
                         Style::default().fg(pal.emerald)
@@ -1074,12 +1199,12 @@ fn render_processes_table(frame: &mut Frame<'_>, app: &TuiApp, area: Rect, pal: 
                     Cell::from(
                         Line::from(p.total_connections.to_string()).alignment(Alignment::Right),
                     ),
-                    Cell::from(sanitize_and_truncate(path, 16)),
+                    Cell::from(sanitize_and_truncate(path, path_max)),
                 ])
             })
             .collect();
         let widths = [
-            Constraint::Length(14),
+            Constraint::Length(13),
             Constraint::Length(11),
             Constraint::Length(4),
             Constraint::Length(6),
@@ -1094,10 +1219,12 @@ fn render_processes_table(frame: &mut Frame<'_>, app: &TuiApp, area: Rect, pal: 
         return;
     }
 
+    // Standard/Wide 8-column layout (`area.width >= 80`).
+    // Fixed overhead: 2 (borders) + 2 ("▸ ") + 7 (gaps) + (14+11+14+4+5+5+6 = 59) = 70.
     let header = Row::new([
         Cell::from("Process"),
         Cell::from("Trust"),
-        Cell::from("Publisher / Signer"),
+        Cell::from("Signer"),
         Cell::from("Base"),
         Cell::from(Line::from("Dests").alignment(Alignment::Right)),
         Cell::from(Line::from("Conns").alignment(Alignment::Right)),
@@ -1107,7 +1234,7 @@ fn render_processes_table(frame: &mut Frame<'_>, app: &TuiApp, area: Rect, pal: 
     .style(pal.header_row_style())
     .bottom_margin(1);
 
-    let path_max = usize::from(area.width.saturating_sub(74)).max(14);
+    let path_max = usize::from(area.width.saturating_sub(70)).max(10);
     let rows: Vec<Row<'_>> = indices
         .iter()
         .filter_map(|&idx| app.processes.get(idx))
@@ -1126,9 +1253,9 @@ fn render_processes_table(frame: &mut Frame<'_>, app: &TuiApp, area: Rect, pal: 
                     .style(Style::default().fg(pal.ink_muted))
             };
             Row::new([
-                Cell::from(sanitize_and_truncate(&p.process_name, 15)),
+                Cell::from(sanitize_and_truncate(&p.process_name, 14)),
                 Cell::from(sig_lbl).style(sig_style),
-                Cell::from(sanitize_and_truncate(signer, 18))
+                Cell::from(sanitize_and_truncate(signer, 14))
                     .style(Style::default().fg(pal.ink_secondary)),
                 Cell::from(if p.baselined { "YES" } else { "NO" }).style(if p.baselined {
                     Style::default().fg(pal.emerald)
@@ -1149,14 +1276,14 @@ fn render_processes_table(frame: &mut Frame<'_>, app: &TuiApp, area: Rect, pal: 
         .collect();
 
     let widths = [
-        Constraint::Length(15),
+        Constraint::Length(14),
         Constraint::Length(11),
-        Constraint::Length(18),
+        Constraint::Length(14),
+        Constraint::Length(4),
         Constraint::Length(5),
         Constraint::Length(5),
         Constraint::Length(6),
-        Constraint::Length(6),
-        Constraint::Min(14),
+        Constraint::Min(10),
     ];
 
     let table = Table::new(rows, widths)
@@ -1184,9 +1311,12 @@ fn render_baseline_table(frame: &mut Frame<'_>, app: &TuiApp, area: Rect, pal: &
         state.select(Some(app.current_selected().min(indices.len() - 1)));
     }
 
-    if area.width < 80 {
+    if area.width < 84 {
+        // Compact 5-column layout (`60x18`, `100x30` split `67`, `120x36` split `80`).
+        // Fixed overhead: 2 (borders) + 2 ("▸ ") + 4 (gaps) + (5+13+5+6 = 29) = 37.
         let header =
             Row::new(["ID", "Process", "Proto", "Target", "Hits"]).style(pal.header_row_style());
+        let target_max = usize::from(area.width.saturating_sub(37)).max(15);
         let rows: Vec<Row<'_>> = indices
             .iter()
             .filter_map(|&idx| app.baseline_rules.get(idx))
@@ -1198,16 +1328,16 @@ fn render_baseline_table(frame: &mut Frame<'_>, app: &TuiApp, area: Rect, pal: &
                     .unwrap_or("*");
                 Row::new([
                     Cell::from(format!("#{}", r.id)),
-                    Cell::from(sanitize_and_truncate(&r.process_name, 14)),
+                    Cell::from(sanitize_and_truncate(&r.process_name, 13)),
                     Cell::from(r.protocol.as_str()),
-                    Cell::from(sanitize_and_truncate(target, 18)),
+                    Cell::from(sanitize_and_truncate(target, target_max)),
                     Cell::from(Line::from(r.match_count.to_string()).alignment(Alignment::Right)),
                 ])
             })
             .collect();
         let widths = [
             Constraint::Length(5),
-            Constraint::Length(14),
+            Constraint::Length(13),
             Constraint::Length(5),
             Constraint::Min(15),
             Constraint::Length(6),
@@ -1221,6 +1351,8 @@ fn render_baseline_table(frame: &mut Frame<'_>, app: &TuiApp, area: Rect, pal: &
         return;
     }
 
+    // Standard/Wide 8-column layout (`area.width >= 84`).
+    // Fixed overhead: 2 (borders) + 2 ("▸ ") + 7 (gaps) + (4+14+5+16+5+9+5 = 58) = 69.
     let header = Row::new([
         Cell::from("ID"),
         Cell::from("Process"),
@@ -1234,7 +1366,7 @@ fn render_baseline_table(frame: &mut Frame<'_>, app: &TuiApp, area: Rect, pal: &
     .style(pal.header_row_style())
     .bottom_margin(1);
 
-    let dom_max = usize::from(area.width.saturating_sub(68)).max(14);
+    let dom_max = usize::from(area.width.saturating_sub(69)).max(12);
     let rows: Vec<Row<'_>> = indices
         .iter()
         .filter_map(|&idx| app.baseline_rules.get(idx))
@@ -1246,7 +1378,7 @@ fn render_baseline_table(frame: &mut Frame<'_>, app: &TuiApp, area: Rect, pal: &
             };
             Row::new([
                 Cell::from(format!("#{}", r.id)).style(Style::default().fg(pal.ink_secondary)),
-                Cell::from(sanitize_and_truncate(&r.process_name, 15)),
+                Cell::from(sanitize_and_truncate(&r.process_name, 14)),
                 Cell::from(r.protocol.as_str()).style(Style::default().fg(pal.ink_secondary)),
                 Cell::from(
                     r.remote_ip
@@ -1274,14 +1406,14 @@ fn render_baseline_table(frame: &mut Frame<'_>, app: &TuiApp, area: Rect, pal: &
         .collect();
 
     let widths = [
-        Constraint::Length(5),
-        Constraint::Length(15),
+        Constraint::Length(4),
+        Constraint::Length(14),
         Constraint::Length(5),
         Constraint::Length(16),
-        Constraint::Min(14),
+        Constraint::Min(12),
         Constraint::Length(5),
-        Constraint::Length(10),
-        Constraint::Length(6),
+        Constraint::Length(9),
+        Constraint::Length(5),
     ];
 
     let table = Table::new(rows, widths)
@@ -1294,8 +1426,15 @@ fn render_baseline_table(frame: &mut Frame<'_>, app: &TuiApp, area: Rect, pal: &
 }
 
 fn render_inspector_pane(frame: &mut Frame<'_>, app: &TuiApp, area: Rect, pal: &Palette) {
-    let title = if app.inspector_scroll > 0 {
-        format!(" Inspector (+{} · J/K) ", app.inspector_scroll)
+    let lines = build_inspector_lines(app, pal);
+    let inner_w = area.width.saturating_sub(2);
+    let inner_h = area.height.saturating_sub(2);
+    let max_scroll = wrapped_line_count(&lines, inner_w).saturating_sub(inner_h);
+    app.last_inspector_max_scroll.set(max_scroll);
+    let scroll = app.inspector_scroll.min(max_scroll);
+
+    let title = if scroll > 0 {
+        format!(" Inspector (+{scroll} · J/K) ")
     } else {
         " Inspector ".to_string()
     };
@@ -1304,10 +1443,6 @@ fn render_inspector_pane(frame: &mut Frame<'_>, app: &TuiApp, area: Rect, pal: &
         false,
         pal.surface,
     );
-
-    let lines = build_inspector_lines(app, pal);
-    let max_scroll = (lines.len() as u16).saturating_sub(area.height.saturating_sub(2));
-    let scroll = app.inspector_scroll.min(max_scroll);
 
     let inspector = Paragraph::new(lines)
         .block(block)
@@ -1786,7 +1921,7 @@ fn render_footer_compact(frame: &mut Frame<'_>, app: &TuiApp, area: Rect, pal: &
             ("/", "Find"),
             ("f", "Filt"),
             ("s", "Sort"),
-            ("Enter", "Info"),
+            ("Ent", "Info"),
             ("?", "Help"),
             ("q", "Quit"),
         ],
@@ -1803,13 +1938,12 @@ fn build_fitting_keybar(
     max_width: usize,
     pal: &Palette,
 ) -> Line<'static> {
+    let item_width = |(k, d): (&str, &str)| -> usize { k.chars().count() + 1 + d.chars().count() };
     let total_with_gap = |gap: usize| -> usize {
         1 + bindings
             .iter()
             .enumerate()
-            .map(|(i, &(k, d))| {
-                (if i == 0 { 0 } else { gap }) + k.chars().count() + 1 + d.chars().count()
-            })
+            .map(|(i, &pair)| (if i == 0 { 0 } else { gap }) + item_width(pair))
             .sum::<usize>()
     };
     let gap_str = if total_with_gap(2) <= max_width {
@@ -1819,15 +1953,46 @@ fn build_fitting_keybar(
     };
     let gap_len = gap_str.len();
 
-    let mut spans: Vec<Span<'static>> = vec![Span::raw(" ")];
-    let mut used = 1usize;
+    // Always pin trailing `?:Help` and `q:Quit` when present so exit/help hints never drop.
+    let pin_count = bindings.len().min(2);
+    let split_at = bindings.len() - pin_count;
+    let (head, tail) = bindings.split_at(split_at);
+    let tail_only_width: usize = tail
+        .iter()
+        .enumerate()
+        .map(|(i, &pair)| (if i == 0 { 0 } else { gap_len }) + item_width(pair))
+        .sum();
 
-    for (idx, &(k, desc)) in bindings.iter().enumerate() {
-        let sep = if idx == 0 { 0 } else { gap_len };
-        let item_len = sep + k.chars().count() + 1 + desc.chars().count();
-        if used + item_len > max_width {
+    let mut chosen: Vec<(&str, &str)> = Vec::with_capacity(bindings.len());
+    let mut used = 1usize; // leading space
+
+    for &pair in head {
+        let sep = if chosen.is_empty() { 0 } else { gap_len };
+        let cand_len = sep + item_width(pair);
+        let tail_needed = if tail.is_empty() {
+            0
+        } else {
+            gap_len + tail_only_width
+        };
+        if used + cand_len + tail_needed > max_width {
             break;
         }
+        used += cand_len;
+        chosen.push(pair);
+    }
+
+    for &pair in tail {
+        let sep = if chosen.is_empty() { 0 } else { gap_len };
+        let cand_len = sep + item_width(pair);
+        if used + cand_len > max_width {
+            break;
+        }
+        used += cand_len;
+        chosen.push(pair);
+    }
+
+    let mut spans: Vec<Span<'static>> = vec![Span::raw(" ")];
+    for (idx, (k, desc)) in chosen.into_iter().enumerate() {
         if idx > 0 {
             spans.push(Span::raw(gap_str));
         }
@@ -1839,7 +2004,6 @@ fn build_fitting_keybar(
             format!(":{desc}"),
             Style::default().fg(pal.ink_secondary),
         ));
-        used += item_len;
     }
 
     Line::from(spans)
@@ -2133,7 +2297,10 @@ fn render_detail_popup(frame: &mut Frame<'_>, app: &TuiApp, pal: &Palette) {
 
     let max_title = usize::from(area.width.saturating_sub(4)).max(8);
     let title_clean = sanitize_and_truncate(&title, max_title);
-    let max_scroll = (lines.len() as u16).saturating_sub(area.height.saturating_sub(2));
+    let inner_w = area.width.saturating_sub(2);
+    let inner_h = area.height.saturating_sub(2);
+    let max_scroll = wrapped_line_count(&lines, inner_w).saturating_sub(inner_h);
+    app.last_modal_max_scroll.set(max_scroll);
     let scroll = app.modal_scroll.min(max_scroll);
 
     let popup = Paragraph::new(lines)
@@ -2242,7 +2409,10 @@ fn render_help_popup(frame: &mut Frame<'_>, app: &TuiApp, pal: &Palette) {
         ),
     ];
 
-    let max_scroll = (lines.len() as u16).saturating_sub(area.height.saturating_sub(2));
+    let inner_w = area.width.saturating_sub(2);
+    let inner_h = area.height.saturating_sub(2);
+    let max_scroll = wrapped_line_count(&lines, inner_w).saturating_sub(inner_h);
+    app.last_modal_max_scroll.set(max_scroll);
     let scroll = app.modal_scroll.min(max_scroll);
 
     let popup = Paragraph::new(lines)
@@ -2269,6 +2439,87 @@ fn kv(label: &str, value: &str, pal: &Palette) -> Line<'static> {
         ),
         Span::styled(value.to_string(), Style::default().fg(pal.ink)),
     ])
+}
+
+/// Estimates the wrapped visual line count of `lines` inside `inner_width` matching
+/// `Paragraph::wrap(Wrap { trim: false })` so `max_scroll` always reaches the bottom row.
+fn wrapped_line_count(lines: &[Line<'_>], inner_width: u16) -> u16 {
+    let width = usize::from(inner_width.max(1));
+    let mut total_rows = 0usize;
+
+    for line in lines {
+        let mut plain = String::new();
+        for span in &line.spans {
+            plain.push_str(span.content.as_ref());
+        }
+        if plain.is_empty() {
+            total_rows += 1;
+            continue;
+        }
+
+        let mut row_used = 0usize;
+        let mut line_rows = 1usize;
+        let mut chars = plain.chars().peekable();
+
+        while let Some(first) = chars.next() {
+            let is_space = first == ' ';
+            let mut token = String::new();
+            token.push(first);
+            while let Some(&next_ch) = chars.peek() {
+                if (next_ch == ' ') == is_space {
+                    token.push(next_ch);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+
+            let tok_w = Line::from(token.as_str()).width();
+            if tok_w == 0 {
+                continue;
+            }
+
+            if row_used == 0 {
+                if tok_w <= width {
+                    row_used = tok_w;
+                } else {
+                    let full = tok_w / width;
+                    let rem = tok_w % width;
+                    if rem == 0 {
+                        line_rows += full.saturating_sub(1);
+                        row_used = width;
+                    } else {
+                        line_rows += full;
+                        row_used = rem;
+                    }
+                }
+            } else if row_used + tok_w <= width {
+                row_used += tok_w;
+            } else if is_space {
+                // Overflowing spaces at end of wrapped line advance to the next row.
+                line_rows += 1;
+                row_used = tok_w.min(width);
+            } else if tok_w <= width {
+                line_rows += 1;
+                row_used = tok_w;
+            } else {
+                line_rows += 1;
+                let full = tok_w / width;
+                let rem = tok_w % width;
+                if rem == 0 {
+                    line_rows += full.saturating_sub(1);
+                    row_used = width;
+                } else {
+                    line_rows += full;
+                    row_used = rem;
+                }
+            }
+        }
+
+        total_rows += line_rows;
+    }
+
+    total_rows.min(usize::from(u16::MAX)) as u16
 }
 
 /// Computes a responsive centered modal rectangle that automatically expands on small terminals

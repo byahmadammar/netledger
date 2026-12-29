@@ -261,12 +261,7 @@ impl CachedDnsResolver {
             .backend
             .lookup_ptr(ip)
             .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
-            .filter(|h| {
-                !h.is_empty()
-                    && !h.contains(char::is_whitespace)
-                    && !h.ends_with(UNVERIFIED_PTR_SUFFIX)
-                    && h.parse::<IpAddr>().is_err()
-            });
+            .filter(|h| is_verified_dns_hostname(h));
 
         let target_ip = canonical_ip(ip);
         let (hostname, domain, fcrdns_verified) = match raw_ptr {

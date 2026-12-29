@@ -729,6 +729,13 @@ fn tui_neutralizes_ansi_osc_c1_bidi_and_handles_utf8_torture_and_ipv6_brackets()
     let rep = engine.poll_once().unwrap();
     app.apply_poll(rep, engine.store()).unwrap();
 
+    // Verify HostileDnsBackend's BiDi/OSC52 PTR was rejected right at the DNS boundary, AND
+    // also inject a direct hostile remote_hostname into `app.live_connections[0]` to verify
+    // render-time sanitization as a second independent defense layer!
+    assert_eq!(app.live_connections[0].observation.remote_hostname, None);
+    app.live_connections[0].observation.remote_hostname =
+        Some("direct\x1b]52;c;cHduZWQ=\x07\u{202E}ptr.evil.example\u{202C}".to_string());
+
     for &(w, h) in &[(136, 36), (60, 18)] {
         let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
         for tab in Tab::ALL {
@@ -773,12 +780,235 @@ fn tui_neutralizes_ansi_osc_c1_bidi_and_handles_utf8_torture_and_ipv6_brackets()
         "IPv6 endpoint must render with RFC 3986 brackets: {v6_screen}"
     );
 
-    // Search by Arabic username `"أحمد"`
+    // Search by Arabic username `"أحمد"` and verify U+2028 / U+2029 are rejected in search input!
     app.handle_key(key(KeyCode::Esc));
     app.handle_key(key(KeyCode::Char('/')));
+    app.handle_key(key(KeyCode::Char('\u{2028}')));
+    app.handle_key(key(KeyCode::Char('\u{2029}')));
     for ch in "أحمد".chars() {
         app.handle_key(key(KeyCode::Char(ch)));
     }
+    assert_eq!(app.search_query, "أحمد");
     app.handle_key(key(KeyCode::Enter));
     assert_eq!(app.filtered_live_indices().len(), 1);
+}
+
+#[derive(Debug)]
+struct UntrustedLongHostCollector;
+
+impl ConnectionCollector for UntrustedLongHostCollector {
+    fn collect_outbound(&mut self, _config: &Config) -> PlatformResult<Vec<RawConnection>> {
+        Ok(vec![RawConnection {
+            pid: 8888,
+            protocol: Protocol::Tcp4,
+            local_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 99)),
+            local_port: 54321,
+            remote_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 88)),
+            remote_port: 8443,
+            state: ConnectionState::Established,
+            socket_create_time: None,
+        }])
+    }
+
+    fn backend_name(&self) -> &'static str {
+        "ResponsiveLayoutAuditBackend"
+    }
+}
+
+#[derive(Debug)]
+struct UntrustedLongHostInspector;
+
+impl ProcessInspector for UntrustedLongHostInspector {
+    fn inspect(&mut self, pid: u32) -> ProcessInfo {
+        ProcessInfo {
+            pid,
+            name: "untrusted_agent.exe".to_string(),
+            exe_path: Some(
+                r"C:\Program Files\Vendor\Subfolder\Deep\Path\For\Wrapping\untrusted_agent.exe"
+                    .to_string(),
+            ),
+            sha256: Some("cc".repeat(32)),
+            signature: SignatureInfo {
+                status: SignatureStatus::SignedUntrusted,
+                signer: Some("Self-Signed Untrusted Publisher Corp".to_string()),
+                is_catalog_signed: false,
+                detail: Some("CERT_E_UNTRUSTEDROOT (0x800B0109)".to_string()),
+            },
+            create_time: None,
+        }
+    }
+}
+
+#[test]
+fn tui_responsive_viewports_60_88_100_120_136_never_clip_badges_tabs_footer_or_wrapped_scroll() {
+    use std::collections::HashMap;
+
+    let cfg = Config {
+        learning_duration: Duration::ZERO, // Start directly in Monitoring mode so alerts are raised
+        ..Config::default()
+    };
+    let store = Store::open_in_memory(cfg.learning_duration).unwrap();
+    store
+        .add_baseline_rule(&NewBaselineRule {
+            process_key: r"c:\program files\trusted.exe".to_string(),
+            process_name: "trusted.exe".to_string(),
+            protocol: Protocol::Tcp4,
+            remote_ip: Some("140.82.121.4".to_string()),
+            remote_domain: Some("very-long-registrable-domain-example.org".to_string()),
+            remote_port: Some(443),
+            source: BaselineSource::PromotedFromAlert,
+            notes: Some("Promoted baseline rule".to_string()),
+            created_at: Utc::now(),
+        })
+        .unwrap();
+
+    let mut dns_records = HashMap::new();
+    dns_records.insert(
+        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 88)),
+        "very-long-suspicious-edge-node-01.untrusted-cdn.example.net".to_string(),
+    );
+    let dns = CachedDnsResolver::new(
+        Box::new(StaticDnsBackend::new(dns_records)),
+        true,
+        Duration::from_secs(300),
+        Duration::from_secs(60),
+        64,
+    );
+
+    let mut engine = Engine::new(
+        cfg,
+        store,
+        Box::new(UntrustedLongHostCollector),
+        Box::new(UntrustedLongHostInspector),
+        dns,
+    );
+    let mut app = TuiApp::new(engine.backend_name(), engine.store().stats().unwrap());
+    let rep = engine.poll_once().unwrap();
+    app.apply_poll(rep, engine.store()).unwrap();
+
+    // Mark the first alert as Acknowledged so `"acknowledged"` (12 chars) is rendered in Alerts table!
+    app.active_tab = Tab::Alerts;
+    let first_alert_id = app.selected_alert().unwrap().id;
+    execute_action(&mut engine, &mut app, AppAction::AckAlert(first_alert_id)).unwrap();
+    app.active_tab = Tab::Live;
+
+    // 1. Audit all 5 required viewports (`60x18`, `88x24`, `100x30`, `120x36`, `136x36`) + `122x36` wide
+    for &(w, h) in &[(60, 18), (88, 24), (100, 30), (120, 36), (136, 36)] {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+
+        for &show_insp in &[true, false] {
+            app.show_inspector = show_insp;
+            for tab in Tab::ALL {
+                app.active_tab = tab;
+                terminal.draw(|f| ui::render(f, &app)).unwrap();
+                let screen = buffer_to_string(&terminal);
+
+                // Pinned trailing footer hints MUST always be visible on every tab & viewport!
+                assert!(
+                    screen.contains("?:Help"),
+                    "missing `?:Help` on {tab:?} at {w}x{h} (inspector={show_insp}):\n{screen}"
+                );
+                assert!(
+                    screen.contains("q:Quit"),
+                    "missing `q:Quit` on {tab:?} at {w}x{h} (inspector={show_insp}):\n{screen}"
+                );
+
+                // All 4 view tabs (`[1]`..`[4]` and `Base`) MUST always be visible without clipping!
+                for marker in ["[1]", "[2]", "[3]", "[4]", "Base"] {
+                    assert!(
+                        screen.contains(marker),
+                        "clipped tab `{marker}` on {tab:?} at {w}x{h}:\n{screen}"
+                    );
+                }
+
+                match tab {
+                    Tab::Live => {
+                        assert!(
+                            screen.contains("● UNTRUSTED"),
+                            "`● UNTRUSTED` clipped on Live tab at {w}x{h} (inspector={show_insp}):\n{screen}"
+                        );
+                        assert!(
+                            screen.contains(":8443"),
+                            "`:8443` port suffix clipped on Live tab at {w}x{h} (inspector={show_insp}):\n{screen}"
+                        );
+                    }
+                    Tab::Alerts => {
+                        assert!(
+                            screen.contains("acknowledged"),
+                            "`acknowledged` (12 chars) clipped on Alerts tab at {w}x{h} (inspector={show_insp}):\n{screen}"
+                        );
+                    }
+                    Tab::Processes => {
+                        assert!(
+                            screen.contains("● UNTRUSTED"),
+                            "`● UNTRUSTED` clipped on Processes tab at {w}x{h} (inspector={show_insp}):\n{screen}"
+                        );
+                    }
+                    Tab::Baseline => {}
+                }
+            }
+        }
+
+        // Also verify Filter & Sort box never clips `s:Endpoint↑` even with `f:Untrusted` + long search query!
+        if w >= 88 {
+            app.show_inspector = true;
+            app.active_tab = Tab::Live;
+            app.quick_filter = QuickFilter::Untrusted;
+            app.sort_mode = SortMode::Endpoint;
+            app.search_query = "very_long_filter_query_token_12345".to_string();
+            for search_active in [true, false] {
+                app.search_mode = search_active;
+                terminal.draw(|f| ui::render(f, &app)).unwrap();
+                let screen = buffer_to_string(&terminal);
+                assert!(
+                    screen.contains("f:Untrusted"),
+                    "`f:Untrusted` clipped at {w}x{h} (search_mode={search_active}):\n{screen}"
+                );
+                assert!(
+                    screen.contains("s:Endpoint↑"),
+                    "`s:Endpoint↑` clipped at {w}x{h} (search_mode={search_active}):\n{screen}"
+                );
+            }
+            app.search_mode = false;
+            app.search_query.clear();
+            app.quick_filter = QuickFilter::All;
+            app.sort_mode = SortMode::Anomaly;
+        }
+    }
+
+    // 2. Verify wrapped scroll clamping at `60x18` reaches the bottom of Help (`?` + `G`) and Detail (`Enter` + `G`)!
+    let mut compact_term = Terminal::new(TestBackend::new(60, 18)).unwrap();
+    app.active_tab = Tab::Live;
+    app.handle_key(key(KeyCode::Char('?')));
+    assert!(app.show_help);
+    compact_term.draw(|f| ui::render(f, &app)).unwrap();
+
+    // Jump to bottom via `G` -> bottom-most Help row (`Quit (q/Esc/Ctrl+C)`) MUST be visible!
+    app.handle_key(key(KeyCode::Char('G')));
+    compact_term.draw(|f| ui::render(f, &app)).unwrap();
+    let help_bottom = buffer_to_string(&compact_term);
+    assert!(
+        help_bottom.contains("Quit (q/Esc/Ctrl+C)"),
+        "Help bottom line unreachable via `G` at 60x18:\n{help_bottom}"
+    );
+
+    // Pressing `k` once from bottom immediately scrolls up 1 row (no 65,500 dead presses)!
+    let max_help_scroll = app.modal_scroll;
+    assert!(max_help_scroll > 4);
+    app.handle_key(key(KeyCode::Char('k')));
+    assert!(app.modal_scroll < max_help_scroll);
+    app.handle_key(key(KeyCode::Esc));
+    assert!(!app.show_help);
+
+    // Same for Detail modal at `60x18`: `Enter` + `G` reaches bottom `First / Last Seen`!
+    app.handle_key(key(KeyCode::Enter));
+    assert!(app.show_detail);
+    compact_term.draw(|f| ui::render(f, &app)).unwrap();
+    app.handle_key(key(KeyCode::End));
+    compact_term.draw(|f| ui::render(f, &app)).unwrap();
+    let detail_bottom = buffer_to_string(&compact_term);
+    assert!(
+        detail_bottom.contains("First / Last Seen"),
+        "Detail bottom line unreachable via `End` at 60x18:\n{detail_bottom}"
+    );
 }

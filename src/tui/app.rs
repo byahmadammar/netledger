@@ -10,6 +10,7 @@ use crate::sanitize::{format_addr_port, format_ip_port, is_bidi_control, sanitiz
 use crate::store::{Store, StoreResult};
 use chrono::{DateTime, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::cell::Cell;
 
 /// Top-level views in the NetLedger TUI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -222,9 +223,11 @@ pub struct TuiApp {
     pub sort_mode: SortMode,
     pub show_inspector: bool,
     pub inspector_scroll: u16,
+    pub(crate) last_inspector_max_scroll: Cell<u16>,
     pub show_detail: bool,
     pub show_help: bool,
     pub modal_scroll: u16,
+    pub(crate) last_modal_max_scroll: Cell<u16>,
     pub status_message: Option<String>,
     pub last_poll_at: Option<DateTime<Utc>>,
     pub should_quit: bool,
@@ -248,9 +251,11 @@ impl TuiApp {
             sort_mode: SortMode::Anomaly,
             show_inspector: true,
             inspector_scroll: 0,
+            last_inspector_max_scroll: Cell::new(u16::MAX),
             show_detail: false,
             show_help: false,
             modal_scroll: 0,
+            last_modal_max_scroll: Cell::new(u16::MAX),
             status_message: None,
             last_poll_at: None,
             should_quit: false,
@@ -719,10 +724,10 @@ impl TuiApp {
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
                         && !c.is_control()
                         && !is_bidi_control(c)
-                        && c != '\u{FEFF}' =>
+                        && !matches!(c, '\u{FEFF}' | '\u{2028}' | '\u{2029}') =>
                 {
                     self.search_query.push(c);
-                    self.inspector_scroll = 0;
+                    self.reset_inspector_scroll();
                     self.clamp_selections();
                 }
                 _ => {}
@@ -732,6 +737,7 @@ impl TuiApp {
 
         // Modal overlays (Help / Full Detail) support scrolling and dismissal.
         if self.show_help || self.show_detail {
+            let max_s = self.last_modal_max_scroll.get();
             match key.code {
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {
                     if self.show_help {
@@ -739,29 +745,29 @@ impl TuiApp {
                     } else {
                         self.show_detail = false;
                     }
-                    self.modal_scroll = 0;
+                    self.reset_modal_scroll();
                 }
                 KeyCode::Char('?') if self.show_help => {
                     self.show_help = false;
-                    self.modal_scroll = 0;
+                    self.reset_modal_scroll();
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
-                    self.modal_scroll = self.modal_scroll.saturating_add(1);
+                    self.modal_scroll = self.modal_scroll.min(max_s).saturating_add(1).min(max_s);
                 }
                 KeyCode::Up | KeyCode::Char('k') => {
-                    self.modal_scroll = self.modal_scroll.saturating_sub(1);
+                    self.modal_scroll = self.modal_scroll.min(max_s).saturating_sub(1);
                 }
                 KeyCode::PageDown => {
-                    self.modal_scroll = self.modal_scroll.saturating_add(8);
+                    self.modal_scroll = self.modal_scroll.min(max_s).saturating_add(8).min(max_s);
                 }
                 KeyCode::PageUp => {
-                    self.modal_scroll = self.modal_scroll.saturating_sub(8);
+                    self.modal_scroll = self.modal_scroll.min(max_s).saturating_sub(8);
                 }
                 KeyCode::Home | KeyCode::Char('g') => {
                     self.modal_scroll = 0;
                 }
                 KeyCode::End | KeyCode::Char('G') => {
-                    self.modal_scroll = 64;
+                    self.modal_scroll = u16::MAX;
                 }
                 _ => {}
             }
@@ -777,7 +783,7 @@ impl TuiApp {
                 if !self.search_query.is_empty() || self.quick_filter != QuickFilter::All {
                     self.search_query.clear();
                     self.quick_filter = QuickFilter::All;
-                    self.inspector_scroll = 0;
+                    self.reset_inspector_scroll();
                     self.clamp_selections();
                     self.set_status("Filter cleared");
                     AppAction::None
@@ -788,7 +794,7 @@ impl TuiApp {
             }
             KeyCode::Char('?') => {
                 self.show_help = true;
-                self.modal_scroll = 0;
+                self.reset_modal_scroll();
                 AppAction::None
             }
             KeyCode::Char('/') => {
@@ -797,14 +803,14 @@ impl TuiApp {
             }
             KeyCode::Char('f') => {
                 self.quick_filter = self.quick_filter.next();
-                self.inspector_scroll = 0;
+                self.reset_inspector_scroll();
                 self.clamp_selections();
                 self.set_status(format!("Quick filter: {}", self.quick_filter.label()));
                 AppAction::None
             }
             KeyCode::Char('F') => {
                 self.quick_filter = self.quick_filter.prev();
-                self.inspector_scroll = 0;
+                self.reset_inspector_scroll();
                 self.clamp_selections();
                 self.set_status(format!("Quick filter: {}", self.quick_filter.label()));
                 AppAction::None
@@ -812,28 +818,28 @@ impl TuiApp {
             KeyCode::Char('c' | '0') => {
                 self.search_query.clear();
                 self.quick_filter = QuickFilter::All;
-                self.inspector_scroll = 0;
+                self.reset_inspector_scroll();
                 self.clamp_selections();
                 self.set_status("All filters reset");
                 AppAction::None
             }
             KeyCode::Char('s') => {
                 self.sort_mode = self.sort_mode.next();
-                self.inspector_scroll = 0;
+                self.reset_inspector_scroll();
                 self.clamp_selections();
                 self.set_status(format!("Sort order: {}", self.sort_mode.label()));
                 AppAction::None
             }
             KeyCode::Char('S') => {
                 self.sort_mode = self.sort_mode.prev();
-                self.inspector_scroll = 0;
+                self.reset_inspector_scroll();
                 self.clamp_selections();
                 self.set_status(format!("Sort order: {}", self.sort_mode.label()));
                 AppAction::None
             }
             KeyCode::Char('i') => {
                 self.show_inspector = !self.show_inspector;
-                self.inspector_scroll = 0;
+                self.reset_inspector_scroll();
                 self.set_status(if self.show_inspector {
                     "Live inspector pane enabled"
                 } else {
@@ -842,11 +848,17 @@ impl TuiApp {
                 AppAction::None
             }
             KeyCode::Char('J') => {
-                self.inspector_scroll = self.inspector_scroll.saturating_add(1);
+                let max_s = self.last_inspector_max_scroll.get();
+                self.inspector_scroll = self
+                    .inspector_scroll
+                    .min(max_s)
+                    .saturating_add(1)
+                    .min(max_s);
                 AppAction::None
             }
             KeyCode::Char('K') => {
-                self.inspector_scroll = self.inspector_scroll.saturating_sub(1);
+                let max_s = self.last_inspector_max_scroll.get();
+                self.inspector_scroll = self.inspector_scroll.min(max_s).saturating_sub(1);
                 AppAction::None
             }
             KeyCode::Char('1') => {
@@ -891,19 +903,19 @@ impl TuiApp {
             }
             KeyCode::Home | KeyCode::Char('g') => {
                 self.selected[self.active_tab.index()] = 0;
-                self.inspector_scroll = 0;
+                self.reset_inspector_scroll();
                 AppAction::None
             }
             KeyCode::End | KeyCode::Char('G') => {
                 let len = self.current_tab_len();
                 self.selected[self.active_tab.index()] = len.saturating_sub(1);
-                self.inspector_scroll = 0;
+                self.reset_inspector_scroll();
                 AppAction::None
             }
             KeyCode::Enter => {
                 if self.current_tab_len() > 0 {
                     self.show_detail = !self.show_detail;
-                    self.modal_scroll = 0;
+                    self.reset_modal_scroll();
                 }
                 AppAction::None
             }
@@ -967,16 +979,26 @@ impl TuiApp {
         }
     }
 
+    fn reset_inspector_scroll(&mut self) {
+        self.inspector_scroll = 0;
+        self.last_inspector_max_scroll.set(u16::MAX);
+    }
+
+    fn reset_modal_scroll(&mut self) {
+        self.modal_scroll = 0;
+        self.last_modal_max_scroll.set(u16::MAX);
+    }
+
     fn switch_tab(&mut self, next_tab: Tab) {
         self.active_tab = next_tab;
         self.show_detail = false;
-        self.inspector_scroll = 0;
+        self.reset_inspector_scroll();
         self.clamp_selections();
     }
 
     fn move_selection(&mut self, delta: isize) {
         let len = self.current_tab_len();
-        self.inspector_scroll = 0;
+        self.reset_inspector_scroll();
         if len == 0 {
             self.selected[self.active_tab.index()] = 0;
             return;
