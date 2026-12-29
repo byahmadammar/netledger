@@ -42,7 +42,7 @@ impl ConnectionCollector for DemoCollector {
     fn collect_outbound(&mut self, config: &Config) -> PlatformResult<Vec<RawConnection>> {
         self.tick = self.tick.saturating_add(1);
         let local4 = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42));
-        let local6 = IpAddr::V6("2001:db8::42".parse::<Ipv6Addr>().expect("valid ipv6"));
+        let local6 = IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0x0042));
 
         let mut rows = vec![
             // Baseline Windows services & signed desktop apps
@@ -71,7 +71,7 @@ impl ConnectionCollector for DemoCollector {
                 protocol: Protocol::Tcp6,
                 local_ip: local6,
                 local_port: 50112,
-                remote_ip: IpAddr::V6("2620:1ec:c11::200".parse::<Ipv6Addr>().expect("valid ipv6")),
+                remote_ip: IpAddr::V6(Ipv6Addr::new(0x2620, 0x01ec, 0x0c11, 0, 0, 0, 0, 0x0200)),
                 remote_port: 443,
                 state: ConnectionState::Established,
                 socket_create_time: None,

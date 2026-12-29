@@ -20,7 +20,9 @@ pub fn is_verified_dns_hostname(hostname: &str) -> bool {
     !trimmed.is_empty()
         && !trimmed.ends_with(UNVERIFIED_PTR_SUFFIX)
         && !trimmed.contains(char::is_whitespace)
-        && trimmed.parse::<IpAddr>().is_err()
+        && !crate::sanitize::has_unsafe_display_chars(trimmed)
+        && !trimmed.contains(['[', ']', '/', '\\', ':'])
+        && crate::sanitize::parse_ip_allow_brackets(trimmed).is_none()
 }
 
 /// Resolved hostname and derived registrable domain for a remote IP address.
@@ -259,12 +261,7 @@ impl CachedDnsResolver {
             .backend
             .lookup_ptr(ip)
             .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
-            .filter(|h| {
-                !h.is_empty()
-                    && !h.contains(char::is_whitespace)
-                    && !h.ends_with(UNVERIFIED_PTR_SUFFIX)
-                    && h.parse::<IpAddr>().is_err()
-            });
+            .filter(|h| is_verified_dns_hostname(h));
 
         let target_ip = canonical_ip(ip);
         let (hostname, domain, fcrdns_verified) = match raw_ptr {
